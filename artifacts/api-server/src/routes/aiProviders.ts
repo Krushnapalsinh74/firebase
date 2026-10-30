@@ -125,11 +125,11 @@ router.post("/ai-providers/:id/test", requireAuth, async (req, res) => {
           method: "POST",
           headers,
           body: JSON.stringify({
-            model: provider.defaultModel || "llama3",
+            model: provider.defaultModel || "qwen2.5:3b",
             messages: [{ role: "user", content: "Say hello in one word." }],
             max_tokens: 10,
           }),
-          signal: AbortSignal.timeout(6000),
+          signal: AbortSignal.timeout(15000),
         });
         const latencyMs = Date.now() - start;
         if (!response.ok) {
@@ -201,7 +201,7 @@ router.post("/ai-providers/:id/test", requireAuth, async (req, res) => {
 function getDefaultModels(providerType: string): string[] {
   switch (providerType) {
     case "custom_local":
-      return ["llama3", "llama3.1:8b", "mistral", "deepseek-r1", "qwen2.5", "phi3", "custom"];
+      return ["deepseek-r1:1.5b", "qwen2.5:3b", "qwen2.5", "deepseek-r1", "llama3.1:8b", "llama3", "mistral", "phi3", "custom"];
     case "gemini":
       return ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro"];
     case "groq":

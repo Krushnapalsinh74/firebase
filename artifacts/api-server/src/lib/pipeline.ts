@@ -252,15 +252,21 @@ export async function callAIWithTokens(
     }
 
     const body: any = {
-      model: model || "llama3",
+      model: model || "qwen2.5:3b",
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
       ],
       temperature,
-      max_tokens: maxTokens,
+      max_tokens: Math.min(maxTokens || 1200, 1500),
       ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
     };
+
+    console.log(`\n================== 📤 PROMPT SENT TO OLLAMA ==================`);
+    console.log(`Endpoint: ${endpoint} | Model: ${body.model}`);
+    console.log(`[System Prompt]:\n${systemPrompt || '(none)'}`);
+    console.log(`[User Prompt]:\n${userPrompt}`);
+    console.log(`===============================================================\n`);
 
     const response = await fetch(endpoint, {
       method: "POST",
@@ -270,14 +276,28 @@ export async function callAIWithTokens(
 
     if (!response.ok) {
       const err = await response.text();
+      console.error(`❌ [OLLAMA ERROR] HTTP ${response.status}:`, err);
       throw new Error(`Local AI error (${endpoint}) ${response.status}: ${err.slice(0, 300)}`);
     }
 
     const data = await response.json() as any;
-    const content = data.choices?.[0]?.message?.content ?? data.response ?? "";
+    const msg = data.choices?.[0]?.message;
+    const rawContent = msg?.content;
+    const content = (rawContent && typeof rawContent === "string" && rawContent.trim().length > 0)
+      ? rawContent
+      : (msg?.reasoning || data.response || "");
     const pt = data.usage?.prompt_tokens ?? 0;
     const ct = data.usage?.completion_tokens ?? 0;
     const finishReason: string = data.choices?.[0]?.finish_reason ?? "stop";
+
+    console.log(`\n================== 📥 OLLAMA RESPONSE RECEIVED ===============`);
+    console.log(`Tokens: Prompt=${pt}, Completion=${ct} | Finish: ${finishReason}`);
+    if (msg?.reasoning) {
+      console.log(`[Thinking Trace (${msg.reasoning.length} chars)]:\n${msg.reasoning.slice(0, 250)}...`);
+    }
+    console.log(`[Final Content]:\n${content}`);
+    console.log(`===============================================================\n`);
+
     return { content, promptTokens: pt, completionTokens: ct, finishReason };
   }
 
@@ -427,26 +447,29 @@ export async function callAIWithTokens(
 // ─── Tolerant JSON Parser ────────────────────────────────────────────────────
 
 export function extractJsonObject(text: string): string {
-  const mdMatch = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+  // Strip reasoning model <think>...</think> traces before extracting JSON
+  const sanitized = (text || "").replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+
+  const mdMatch = sanitized.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
   if (mdMatch) {
     return mdMatch[1];
   }
 
-  const startMatch = text.match(/(\{|\[)\s*["'{[]/);
+  const startMatch = sanitized.match(/(\{|\[)\s*["'{[]/);
   if (!startMatch) {
-    return text;
+    return sanitized;
   }
   
   const startIndex = startMatch.index!;
-  const startChar = text[startIndex];
+  const startChar = sanitized[startIndex];
   const endChar = startChar === '{' ? '}' : ']';
   
   let stack = 0;
   let inString = false;
   let escape = false;
   
-  for (let i = startIndex; i < text.length; i++) {
-    const char = text[i];
+  for (let i = startIndex; i < sanitized.length; i++) {
+    const char = sanitized[i];
     if (escape) {
       escape = false;
       continue;
@@ -464,18 +487,19 @@ export function extractJsonObject(text: string): string {
       else if (char === endChar) stack--;
       
       if (stack === 0) {
-        return text.substring(startIndex, i + 1);
+        return sanitized.substring(startIndex, i + 1);
       }
     }
   }
   
-  return text.substring(startIndex);
+  return sanitized.substring(startIndex);
 }
 
 export function repairJsonWithLatex(raw: string): string {
   if (!raw || typeof raw !== "string") return "{}";
 
-  let clean = raw.replace(/^\uFEFF/, '').trim();
+  // Strip <think> tags if present
+  let clean = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^\uFEFF/, '').trim();
   clean = clean.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
 
   // Find outermost JSON object or array
@@ -550,7 +574,7 @@ export function repairJsonWithLatex(raw: string): string {
 export function parseJSON<T>(text: string): T {
   if (!text || text.trim().length === 0) throw new Error('[parseJSON] Empty response from AI');
 
-  let clean = text.replace(/^\uFEFF/, '').trim();
+  let clean = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^\uFEFF/, '').trim();
   clean = clean.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
 
   let extracted = clean;
@@ -839,7 +863,8 @@ export function getQuestionTypeSpec(questionType: string): QuestionTypeSpec {
     typeLabel: "Multiple Choice Question (Single Correct)",
     promptInstructions: `MANDATORY QUESTION TYPE: MULTIPLE CHOICE QUESTION (SINGLE CORRECT OPTION)
 - You MUST provide exactly 4 distinct options: A, B, C, D in the "options" array: ["<text of option A>", "<text of option B>", "<text of option C>", "<text of option D>"].
-- EXACTLY ONE option MUST be correct.
+- CRITICAL UNIQUENESS: ALL 4 OPTIONS MUST HAVE COMPLETELY DIFFERENT VALUES / EXPRESSIONS. Never generate duplicate options (e.g. Option A and Option D cannot have identical numerical values or formulas).
+- EXACTLY ONE option MUST be mathematically correct.
 - "correctIndices" MUST be an array containing exactly one correct index: [0] (or 1, 2, 3).
 - "correctAnswer" MUST be the exact value of the correct option.
 - NEVER generate a question without 4 options. Every generated question MUST strictly be a 4-option MCQ.`,
@@ -883,9 +908,11 @@ ${params.customInstructions ? `- Strictly adhere to the Admin's instructions and
 - Require ≥2 conceptual insights with one non-obvious hidden observation.
 - NEVER use standard textbook setups.
 - MATHEMATICAL EXISTENCE & RIGOR (CRITICAL):
+  • Verify every algebra step, series sum, modulus, and trigonometric identity so the final answer matches Option A exactly.
+  • For complex numbers $z = x + iy$, the modulus is $|z| = \\sqrt{x^2 + y^2}$, NOT $x^2 + y^2$. State the exact mathematical definition before substituting variables, and ensure radicals and powers are calculated accurately.
+  • NO DUPLICATE OPTIONS: Verify that Option A, B, C, and D are all completely unique and distinct. If two options evaluate to the same value, you MUST change the distractors.
   • Verify that all constructed geometric loci, tangents, or intersection points (e.g., point M) ACTUALLY EXIST as real points in the specified quadrant/interval. Never assume two curves intersect without algebraic proof.
   • For extrema (minimum/maximum) on an interval (a, b), verify that the extremum is an attained critical point inside the open domain, NOT an unachieved boundary limit / infimum / supremum (e.g. as θ → 0+).
-  • Verify every algebra step, series sum, and trigonometric identity so the final answer matches Option A exactly.
 - CRITICAL: ALL mathematical variables, vectors, and equations MUST be wrapped in single $ signs (e.g., $\\\\vec{a}$ or $x^2 + y^2 = 1$).
 ${ params.includeDiagrams === 'provider'
   ? `- If a visual diagram or technical illustration helps the question, provide it in the "diagram" JSON field. Set "type": "image" and provide a detailed academic "imagePrompt" to be rendered with DALL-E 3.`
@@ -923,6 +950,13 @@ ${params.includeDiagrams !== 'no' ? '(Omit "diagram" field completely if no diag
     const minOptions = qTypeSpec.isTrueFalse ? 2 : 4;
     if (!Array.isArray(data.options) || data.options.length < minOptions) {
       throw new Error(`Model generated non-MCQ format for ${qTypeSpec.typeLabel} (missing ${minOptions} options). Retrying.`);
+    }
+
+    // Check for duplicate options (e.g., duplicated distractors)
+    const normalizedOptions = data.options.map((o: any) => String(o).trim().toLowerCase().replace(/[\s$]/g, ''));
+    const uniqueOptions = new Set(normalizedOptions);
+    if (uniqueOptions.size < normalizedOptions.length) {
+      throw new Error(`Model generated duplicate options in MCQ: [${data.options.join(', ')}]. Retrying with distinct options.`);
     }
   }
 

@@ -22,13 +22,8 @@ export default function StudentLandingPage() {
       {/* Navbar */}
       <nav className="flex items-center justify-between px-6 py-4 max-w-7xl w-full mx-auto border-b border-slate-200">
         <div className="flex items-center gap-3">
-          <div className="h-10 w-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-500 flex items-center justify-center text-white shadow-lg shadow-blue-500/20">
-            <GraduationCap className="h-6 w-6" />
-          </div>
-          <div>
-            <span className="font-extrabold text-lg tracking-tight block leading-tight text-slate-900">Knowledge Park</span>
-            <span className="text-[10px] font-semibold text-blue-600 uppercase tracking-wider">Student Portal</span>
-          </div>
+          <img src="/logo.png" alt="Knowledge Park" className="h-10 w-auto object-contain" />
+          <span className="text-[11px] font-bold text-blue-600 uppercase tracking-wider hidden sm:inline-block border-l border-slate-300 pl-3">Student Portal</span>
         </div>
         <div>
           {student && token ? (

@@ -1,31 +1,6 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Link, useLocation } from 'wouter';
-import { 
-  LayoutDashboard, 
-  Layers, 
-  Sparkles, 
-  FileUp,
-  LibraryBig, 
-  History, 
-  Cpu, 
-  FileText, 
-  BarChart3,
-  LogOut,
-  Menu,
-  Sun,
-  Moon,
-  Globe,
-  IndianRupee,
-  Users,
-  Settings,
-  MonitorPlay,
-  UserCheck,
-  CheckCircle2,
-  ScrollText,
-  BookOpen,
-  Award,
-  User
-} from 'lucide-react';
+import { LayoutDashboard, CreditCard, Layers, Sparkles, FileUp, LibraryBig, History, Cpu, FileText, BarChart3, LogOut, Menu, Pin, PinOff, Sun, Moon, Globe, IndianRupee, Users, Settings, MonitorPlay, UserCheck, CheckCircle2, ScrollText, Chrome } from 'lucide-react';
 import { useAuthStore } from '@/hooks/use-auth';
 import { useThemeStore } from '@/hooks/use-theme';
 import { Sheet, SheetContent, SheetTrigger } from '@/components/ui/sheet';
@@ -33,7 +8,6 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { useQuery } from '@tanstack/react-query';
-import { StudentOnboardingDialog } from '@/student/components/StudentOnboardingDialog';
 
 interface NavItemDef {
   href: string;
@@ -56,31 +30,23 @@ const allNavItems: NavItemDef[] = [
   { href: '/jobs', label: 'Jobs', icon: History, permKey: 'generate' },
   { href: '/providers', label: 'Providers', icon: Cpu, superAdminOnly: true },
   { href: '/browser', label: 'AI Browser & Images', icon: MonitorPlay, permKey: 'generate' },
+  { href: '/chrome-browser', label: 'Chrome Page', icon: Chrome, permKey: 'generate' },
   { href: '/papers', label: 'Papers', icon: FileText, permKey: 'papers' },
   { href: '/analytics', label: 'Analytics', icon: BarChart3, permKey: 'analytics' },
   { href: '/translate', label: 'Translate', icon: Globe, permKey: 'translate' },
   { href: '/plans', label: 'Plans & Pricing', icon: IndianRupee, superAdminOnly: true },
+  { href: '/payments', label: 'Payments', icon: CreditCard, superAdminOnly: true },
   { href: '/students', label: 'Students', icon: Users, superAdminOnly: true },
   { href: '/settings', label: 'Settings', icon: Settings, superAdminOnly: true },
 ];
 
-const studentNavItems: NavItemDef[] = [
-  { href: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { href: '/curriculum', label: 'My Curriculum', icon: BookOpen },
-  { href: '/tests', label: 'Mock Exams', icon: Award },
-  { href: '/practice', label: 'Practice Mode', icon: Layers },
-  { href: '/performance', label: 'Performance', icon: BarChart3 },
-  { href: '/profile', label: 'Profile Settings', icon: User },
-];
-
-function NavLinks() {
-  const [location] = useLocation();
+function NavLinks({ isExpanded = true }: { isExpanded?: boolean }) {
+  const [location, setLocation] = useLocation();
   const token = useAuthStore((s) => s.token);
   const user = useAuthStore((s) => s.user);
   const isSuperAdmin = user?.role === 'admin' || user?.role === 'superadmin';
   const userPerms = (user as any)?.permissions || [];
 
-  // Fetch pending count for approvals badge
   const { data: approvalsData } = useQuery({
     queryKey: ['approvals-count'],
     queryFn: async () => {
@@ -95,38 +61,43 @@ function NavLinks() {
 
   const pendingCount = approvalsData?.pendingCount || 0;
 
-  // Filter navigation items
-  const visibleNavItems = user?.role === 'student' 
-    ? studentNavItems 
-    : allNavItems.filter((item) => {
-        if (isSuperAdmin) return true;
-        if (item.superAdminOnly) return false;
-        if (item.href === '/dashboard' || item.href === '/approvals') return true;
-        if (item.permKey) return userPerms.includes(item.permKey);
-        return false;
-      });
+  const visibleNavItems = allNavItems.filter((item) => {
+    if (isSuperAdmin) return true;
+    if (item.superAdminOnly) return false;
+    if (item.href === '/dashboard' || item.href === '/approvals') return true;
+    if (item.permKey) return userPerms.includes(item.permKey);
+    return false;
+  });
 
   return (
     <div className="flex flex-col gap-1 w-full">
       {visibleNavItems.map(({ href, label, icon: Icon, isApprovalTab }) => {
         const isActive = location.startsWith(href);
         return (
-          <Link key={href} href={href}>
-            <Button
-              variant={isActive ? 'secondary' : 'ghost'}
-              className={`w-full justify-between ${isActive ? 'bg-secondary font-medium' : 'font-normal'}`}
-            >
-              <div className="flex items-center">
-                <Icon className={`mr-2 h-4 w-4 ${isActive ? 'text-primary' : 'text-muted-foreground'}`} />
-                {label}
+          <Button
+            key={href}
+            variant={isActive ? 'secondary' : 'ghost'}
+            className={`w-full relative justify-start px-0 overflow-hidden transition-colors ${isActive ? 'bg-secondary font-medium' : 'font-normal'}`}
+            onClick={() => setLocation(href)}
+            title={!isExpanded ? label : undefined}
+          >
+            <div className="flex items-center w-full">
+              <div className="flex w-[72px] shrink-0 items-center justify-center">
+                <Icon className={`h-5 w-5 ${isActive ? 'text-primary' : 'text-muted-foreground'}`} />
               </div>
-              {isApprovalTab && pendingCount > 0 && isSuperAdmin && (
-                <Badge variant="destructive" className="h-4 px-1.5 text-[10px] rounded-full">
-                  {pendingCount}
-                </Badge>
-              )}
-            </Button>
-          </Link>
+              <div className={`flex items-center transition-all duration-300 ease-in-out overflow-hidden ${isExpanded ? 'w-[140px] opacity-100' : 'w-0 opacity-0'}`}>
+                <span className="truncate">{label}</span>
+                {isApprovalTab && pendingCount > 0 && isSuperAdmin && (
+                  <Badge variant="destructive" className="h-4 px-1.5 text-[10px] rounded-full ml-auto shrink-0">
+                    {pendingCount}
+                  </Badge>
+                )}
+              </div>
+            </div>
+            {isApprovalTab && pendingCount > 0 && isSuperAdmin && !isExpanded && (
+              <span className="absolute top-1 right-5 h-2.5 w-2.5 rounded-full bg-destructive border-2 border-background"></span>
+            )}
+          </Button>
         );
       })}
     </div>
@@ -134,13 +105,18 @@ function NavLinks() {
 }
 
 export function AppLayout({ children }: { children: React.ReactNode }) {
+  const [isPinned, setIsPinned] = useState(false);
+  const [isHovered, setIsHovered] = useState(false);
+  const isExpanded = isPinned || isHovered;
+
+  const [, setLocation] = useLocation();
   const { logout, user } = useAuthStore();
   const { theme, toggle } = useThemeStore();
   const isSubAdmin = user?.role === 'subadmin';
 
   const handleLogout = () => {
     logout();
-    window.location.replace('/login');
+    setLocation('/login');
   };
 
   return (
@@ -148,18 +124,10 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
       {/* Mobile Header */}
       <header className="md:hidden sticky top-0 z-30 flex h-14 items-center justify-between border-b bg-background px-4">
         <div className="flex items-center gap-2">
-          <div className="flex h-8 w-8 items-center justify-center rounded-md bg-primary text-primary-foreground">
-            <span className="font-bold">K</span>
-          </div>
-          <span className="font-semibold tracking-tight">Knowledge Park</span>
+          <img src="/logo.png" alt="Knowledge Park" className="h-8 w-auto object-contain" />
           {isSubAdmin && (
             <Badge variant="outline" className="text-[10px] bg-amber-500/10 text-amber-600 border-amber-500/30">
               Sub-Admin
-            </Badge>
-          )}
-          {user?.role === 'student' && (
-            <Badge variant="outline" className="text-[10px] bg-blue-500/10 text-blue-600 border-blue-500/30">
-              Student
             </Badge>
           )}
         </div>
@@ -171,11 +139,11 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
           </SheetTrigger>
           <SheetContent side="left" className="w-[240px] flex flex-col">
             <div className="flex h-14 items-center px-2">
-              <span className="font-semibold tracking-tight text-lg">Knowledge Park</span>
+              <img src="/logo.png" alt="Knowledge Park" className="h-8 w-auto object-contain" />
             </div>
             <Separator className="mb-4" />
             <div className="flex-1 overflow-auto">
-              <NavLinks />
+              <NavLinks isExpanded={true} />
             </div>
             <div className="mt-auto p-4 border-t flex items-center justify-between">
               <div className="flex flex-col">
@@ -191,47 +159,59 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
       </header>
 
       {/* Desktop Sidebar */}
-      <aside className="hidden md:flex w-64 flex-col border-r bg-card min-h-screen sticky top-0 h-screen">
-        <div className="flex h-16 items-center gap-2 px-6">
-          <div className="flex h-8 w-8 items-center justify-center rounded-md bg-primary text-primary-foreground">
-            <span className="font-bold">K</span>
-          </div>
-          <div className="flex flex-col">
-            <span className="font-bold tracking-tight text-base leading-tight">Knowledge Park</span>
-            <span className="text-[10px] text-muted-foreground flex items-center gap-1">
-              {user?.role === 'student' ? (
-                <Badge variant="outline" className="text-[9px] py-0 px-1 bg-blue-500/10 text-blue-600 border-blue-500/30">
-                  Student Portal
-                </Badge>
-              ) : isSubAdmin ? (
-                <Badge variant="outline" className="text-[9px] py-0 px-1 bg-amber-500/10 text-amber-600 border-amber-500/30">
-                  Sub-Admin Mode
-                </Badge>
-              ) : (
-                'Super Administrator'
-              )}
-            </span>
-          </div>
-        </div>
-        
-        <div className="flex-1 overflow-auto px-3 py-2 space-y-3">
-          <NavLinks />
-        </div>
-        
-        <div className="mt-auto border-t p-4 flex flex-col gap-3">
-          <div className="flex items-center justify-between">
-            <div className="flex flex-col overflow-hidden">
-              <span className="text-sm font-medium truncate">{user?.name || 'Admin'}</span>
-              <span className="text-xs text-muted-foreground truncate">{user?.email || 'admin@knowledgepark.edu'}</span>
+      <aside 
+        className={`hidden md:flex flex-col border-r bg-card min-h-screen sticky top-0 h-screen transition-all duration-300 ease-in-out z-20 ${isExpanded ? 'w-64' : 'w-[72px]'}`}
+        onMouseEnter={() => setIsHovered(true)}
+        onMouseLeave={() => setIsHovered(false)}
+      >
+        <div className="flex h-16 items-center border-b px-0 w-full overflow-hidden shrink-0">
+          <div className="flex w-[72px] shrink-0 items-center justify-center">
+            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-primary text-primary-foreground">
+              <span className="font-bold">K</span>
             </div>
           </div>
-          <div className="flex items-center justify-between pt-1">
-            <Button variant="outline" size="icon" onClick={toggle} title="Toggle theme">
+          <div className={`flex items-center justify-between transition-all duration-300 ease-in-out overflow-hidden ${isExpanded ? 'w-[160px] opacity-100' : 'w-0 opacity-0'}`}>
+            <div className="flex flex-col truncate w-32">
+              <span className="font-bold tracking-tight text-base leading-tight truncate">Knowledge Park</span>
+              <span className="text-[10px] text-muted-foreground flex items-center gap-1 truncate">
+                {isSubAdmin ? 'Sub-Admin Mode' : 'Super Admin'}
+              </span>
+            </div>
+            <Button variant="ghost" size="icon" onClick={() => setIsPinned(!isPinned)} className="shrink-0 text-muted-foreground hover:text-foreground">
+              {isPinned ? <PinOff className="h-4 w-4" /> : <Pin className="h-4 w-4" />}
+            </Button>
+          </div>
+        </div>
+        
+        <div className="flex-1 overflow-y-auto overflow-x-hidden py-4 space-y-2 px-0 hide-scrollbar">
+          <NavLinks isExpanded={isExpanded} />
+        </div>
+        
+        <div className="mt-auto border-t p-0 flex flex-col justify-center h-[120px] relative overflow-hidden shrink-0">
+          <div className={`absolute inset-0 p-4 flex flex-col gap-3 transition-all duration-300 ease-in-out ${isExpanded ? 'opacity-100 translate-y-0 pointer-events-auto' : 'opacity-0 translate-y-4 pointer-events-none'}`}>
+            <div className="flex items-center justify-between">
+              <div className="flex flex-col overflow-hidden w-full">
+                <span className="text-sm font-medium truncate">{user?.name || 'Admin'}</span>
+                <span className="text-xs text-muted-foreground truncate">{user?.email || 'admin@knowledgepark.edu'}</span>
+              </div>
+            </div>
+            <div className="flex items-center justify-between pt-1">
+              <Button variant="outline" size="icon" onClick={toggle} title="Toggle theme">
+                {theme === 'dark' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
+              </Button>
+              <Button variant="outline" size="sm" onClick={handleLogout} className="text-muted-foreground shrink-0 overflow-hidden flex items-center">
+                <LogOut className="mr-2 h-4 w-4" />
+                <span>Log out</span>
+              </Button>
+            </div>
+          </div>
+          
+          <div className={`absolute inset-0 flex flex-col items-center justify-center gap-4 transition-all duration-300 ease-in-out ${!isExpanded ? 'opacity-100 translate-y-0 pointer-events-auto' : 'opacity-0 -translate-y-4 pointer-events-none'}`}>
+            <Button variant="ghost" size="icon" onClick={toggle} title="Toggle theme">
               {theme === 'dark' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
             </Button>
-            <Button variant="outline" size="sm" onClick={handleLogout} className="text-muted-foreground">
-              <LogOut className="mr-2 h-4 w-4" />
-              Log out
+            <Button variant="ghost" size="icon" onClick={handleLogout} className="text-muted-foreground" title="Log out">
+              <LogOut className="h-4 w-4" />
             </Button>
           </div>
         </div>
@@ -243,7 +223,6 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
           {children}
         </div>
       </main>
-      <StudentOnboardingDialog />
     </div>
   );
 }

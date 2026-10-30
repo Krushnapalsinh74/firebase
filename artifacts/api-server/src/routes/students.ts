@@ -146,4 +146,58 @@ router.post("/students/register", async (req, res) => {
   }
 });
 
+// ── DELETE /students/all — wipe all student users from Firebase Auth and Firestore ─
+router.delete("/students/all", requireAuth, async (req, res) => {
+  try {
+    const userRole = (req as any).user?.role;
+    if (userRole !== "admin" && userRole !== "superadmin") {
+      res.status(403).json({ error: "Only admins can delete all users" });
+      return;
+    }
+
+    const ADMIN_EMAILS = new Set(["admin@yunora.ai", "admin@kpark.com", "admin@yunora.edu"]);
+
+    // 1. Get all Firebase Auth users and delete non-admins
+    const authUsers: any[] = [];
+    let pageToken: string | undefined;
+    do {
+      const result = await getAuth().listUsers(1000, pageToken);
+      authUsers.push(...result.users);
+      pageToken = result.pageToken;
+    } while (pageToken);
+
+    const uidsToDelete = authUsers
+      .filter(u => !ADMIN_EMAILS.has(u.email || "") && u.email !== (req as any).user?.email)
+      .map(u => u.uid);
+
+    if (uidsToDelete.length > 0) {
+      for (let i = 0; i < uidsToDelete.length; i += 1000) {
+        const batch = uidsToDelete.slice(i, i + 1000);
+        await getAuth().deleteUsers(batch);
+      }
+    }
+
+    // 2. Delete Firestore 'users' collection where role == 'student'
+    const studentUsersSnap = await firestore.collection("users").where("role", "==", "student").get();
+    if (!studentUsersSnap.empty) {
+      const batchOps = firestore.batch();
+      studentUsersSnap.docs.forEach(doc => batchOps.delete(doc.ref));
+      await batchOps.commit();
+    }
+
+    // 3. Clear user_plans
+    const userPlansSnap = await firestore.collection("user_plans").get();
+    if (!userPlansSnap.empty) {
+      const userPlansBatch = firestore.batch();
+      userPlansSnap.docs.forEach(doc => userPlansBatch.delete(doc.ref));
+      await userPlansBatch.commit();
+    }
+
+    res.json({ success: true, deletedCount: uidsToDelete.length });
+  } catch (err) {
+    req.log.error({ err }, "Delete all students error");
+    res.status(500).json({ error: "Failed to delete students" });
+  }
+});
+
 export const studentsRouter = router;

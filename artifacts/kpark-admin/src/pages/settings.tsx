@@ -5,8 +5,19 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { useToast } from '@/hooks/use-toast';
-import { Loader2, Eye, EyeOff, CheckCircle2, AlertCircle, RefreshCw, KeyRound, UserCheck, ShieldCheck } from 'lucide-react';
+import { 
+  Loader2, Eye, EyeOff, CheckCircle2, AlertCircle, RefreshCw, 
+  KeyRound, UserCheck, ShieldCheck, Trash2, AlertTriangle 
+} from 'lucide-react';
 import { customFetch } from '@workspace/api-client-react';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 
 interface PaymentSettingsData {
   razorpayKeyId?: string;
@@ -32,6 +43,13 @@ export default function SettingsPage() {
     status: 'idle' | 'testing' | 'success' | 'error';
     message: string;
   }>({ status: 'idle', message: '' });
+
+  // Danger Zone dialogs
+  const [resetDataOpen, setResetDataOpen] = useState(false);
+  const [resetUsersOpen, setResetUsersOpen] = useState(false);
+  const [isResettingData, setIsResettingData] = useState(false);
+  const [isResettingUsers, setIsResettingUsers] = useState(false);
+  const [confirmInput, setConfirmInput] = useState('');
 
   const { data, isLoading } = useQuery({
     queryKey: ['paymentSettings'],
@@ -119,6 +137,57 @@ export default function SettingsPage() {
       testAccountEmail: testAccountEmail,
       testAccountPassword: testAccountPassword,
     });
+  };
+
+  const handleResetAllData = async () => {
+    if (confirmInput.trim() !== 'DELETE ALL DATA') {
+      toast({
+        title: 'Confirmation phrase mismatch',
+        description: 'Please type "DELETE ALL DATA" exactly to confirm.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    setIsResettingData(true);
+    try {
+      await customFetch('/settings/reset-all-data', { method: 'POST' });
+      toast({
+        title: 'Factory Reset Complete',
+        description: 'All questions, papers, syllabus hierarchy, and logs have been wiped.',
+      });
+      setResetDataOpen(false);
+      setConfirmInput('');
+      queryClient.invalidateQueries();
+    } catch (err: any) {
+      toast({
+        title: 'Failed to reset data',
+        description: err?.message || 'An error occurred while resetting data.',
+        variant: 'destructive',
+      });
+    } finally {
+      setIsResettingData(false);
+    }
+  };
+
+  const handleResetAllUsers = async () => {
+    setIsResettingUsers(true);
+    try {
+      const res: any = await customFetch('/students/all', { method: 'DELETE' });
+      toast({
+        title: 'All Users Removed',
+        description: `Successfully wiped ${res.deletedCount ?? 'all'} student accounts.`,
+      });
+      setResetUsersOpen(false);
+      queryClient.invalidateQueries({ queryKey: ['/api/students'] });
+    } catch (err: any) {
+      toast({
+        title: 'Failed to remove users',
+        description: err?.message || 'An error occurred while deleting users.',
+        variant: 'destructive',
+      });
+    } finally {
+      setIsResettingUsers(false);
+    }
   };
 
   if (isLoading) {
@@ -303,6 +372,163 @@ export default function SettingsPage() {
           </CardFooter>
         </Card>
       </form>
+
+      {/* Danger Zone Card */}
+      <Card className="border-destructive/40 bg-destructive/5">
+        <CardHeader>
+          <div className="flex items-center gap-2 text-destructive">
+            <div className="p-2 rounded-lg bg-destructive/10">
+              <AlertTriangle className="h-5 w-5" />
+            </div>
+            <div>
+              <CardTitle className="text-destructive">Danger Zone</CardTitle>
+              <CardDescription className="text-destructive/80">
+                Irreversible maintenance actions for purging database data and student accounts.
+              </CardDescription>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-lg border border-destructive/20 bg-background/60">
+            <div>
+              <h4 className="font-semibold text-sm">Remove All Users</h4>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Permanently wipes all student accounts from Firebase Authentication and Firestore profiles.
+              </p>
+            </div>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => setResetUsersOpen(true)}
+              className="gap-2 shrink-0"
+            >
+              <Trash2 className="h-4 w-4" />
+              Remove All Users
+            </Button>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-lg border border-destructive/20 bg-background/60">
+            <div>
+              <h4 className="font-semibold text-sm">Remove All Data (Factory Reset)</h4>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Permanently wipes all questions, papers, syllabus hierarchy (boards, standards, subjects, chapters, topics), generation jobs, and activity logs.
+              </p>
+            </div>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => {
+                setConfirmInput('');
+                setResetDataOpen(true);
+              }}
+              className="gap-2 shrink-0 bg-destructive hover:bg-destructive/90"
+            >
+              <AlertTriangle className="h-4 w-4" />
+              Remove All Data
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Confirm Remove All Data Dialog */}
+      <Dialog open={resetDataOpen} onOpenChange={setResetDataOpen}>
+        <DialogContent className="sm:max-w-[480px]">
+          <DialogHeader>
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-destructive/10 text-destructive mb-3">
+              <AlertTriangle className="h-6 w-6" />
+            </div>
+            <DialogTitle className="text-center text-xl text-destructive">Wipe All Educational Data?</DialogTitle>
+            <DialogDescription className="text-center pt-2">
+              This will permanently delete <strong>all questions, papers, syllabus hierarchy, and generation jobs</strong> from the Firestore database.
+              <br /><br />
+              Admin accounts will remain intact. This action cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            <Label className="text-xs text-muted-foreground">
+              To verify, type <span className="font-mono font-bold text-foreground">DELETE ALL DATA</span> below:
+            </Label>
+            <Input
+              value={confirmInput}
+              onChange={(e) => setConfirmInput(e.target.value)}
+              placeholder="DELETE ALL DATA"
+              className="font-mono text-sm"
+              autoFocus
+            />
+          </div>
+          <DialogFooter className="gap-2 sm:gap-0 mt-4">
+            <Button
+              variant="outline"
+              onClick={() => setResetDataOpen(false)}
+              disabled={isResettingData}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={handleResetAllData}
+              disabled={isResettingData || confirmInput.trim() !== 'DELETE ALL DATA'}
+              className="gap-2"
+            >
+              {isResettingData ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Wiping Data...
+                </>
+              ) : (
+                <>
+                  <Trash2 className="h-4 w-4" />
+                  Wipe Everything
+                </>
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Confirm Remove All Users Dialog */}
+      <Dialog open={resetUsersOpen} onOpenChange={setResetUsersOpen}>
+        <DialogContent className="sm:max-w-[425px]">
+          <DialogHeader>
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-destructive/10 text-destructive mb-3">
+              <AlertTriangle className="h-6 w-6" />
+            </div>
+            <DialogTitle className="text-center text-xl text-destructive">Remove All Student Users?</DialogTitle>
+            <DialogDescription className="text-center pt-2">
+              This will permanently delete <strong>all student accounts</strong> from Firebase Authentication and Firestore profiles.
+              <br /><br />
+              <span className="text-destructive font-semibold">This action cannot be undone.</span>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 sm:gap-0 mt-4">
+            <Button
+              variant="outline"
+              onClick={() => setResetUsersOpen(false)}
+              disabled={isResettingUsers}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={handleResetAllUsers}
+              disabled={isResettingUsers}
+              className="gap-2"
+            >
+              {isResettingUsers ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Removing...
+                </>
+              ) : (
+                <>
+                  <Trash2 className="h-4 w-4" />
+                  Yes, Remove All Users
+                </>
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

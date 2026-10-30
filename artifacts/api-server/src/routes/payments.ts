@@ -81,7 +81,7 @@ router.post("/payments/test-keys", requireAuth, async (req, res) => {
 // ── POST /payments/order — Create Razorpay Order ─────────────────────────────
 router.post("/payments/order", requireAuth, async (req, res) => {
   try {
-    const { planId } = req.body;
+    const { planId, promoCode } = req.body;
     const user = (req as any).user;
     if (!user) {
       res.status(401).json({ error: "Unauthorized" });
@@ -109,8 +109,15 @@ router.post("/payments/order", requireAuth, async (req, res) => {
       key_secret: config.razorpayKeySecret,
     });
 
-    const price = Number(plan.price || 0);
-    const amountInPaise = Math.round(price * 100);
+    let price = Number(plan.price || 0);
+    if (promoCode && plan.promoCode && String(promoCode).trim().toUpperCase() === String(plan.promoCode).trim().toUpperCase()) {
+      const discount = Number(plan.discountPercent || 0);
+      if (discount > 0 && discount <= 100) {
+        price = price - (price * discount / 100);
+      }
+    }
+    
+    const amountInPaise = Math.max(100, Math.round(price * 100)); // Force minimum 1 Rupee (100 paise)
     const receipt = `rcpt_${Date.now()}_${String(userId).slice(-4)}`;
 
     const order = await razorpay.orders.create({

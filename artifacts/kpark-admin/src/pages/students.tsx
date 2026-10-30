@@ -1,5 +1,6 @@
-import React from 'react';
-import { useListStudents } from '@workspace/api-client-react';
+import React, { useState } from 'react';
+import { useListStudents, customFetch } from '@workspace/api-client-react';
+import { useQueryClient } from '@tanstack/react-query';
 import { 
   Table, 
   TableBody, 
@@ -8,8 +9,18 @@ import {
   TableHeader, 
   TableRow 
 } from '@/components/ui/table';
-import { Users, Mail, Phone, Chrome } from 'lucide-react';
+import { Users, Mail, Phone, Chrome, Trash2, Loader2, AlertTriangle } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { useToast } from '@/hooks/use-toast';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 
 function ProviderIcon({ provider }: { provider: string }) {
   if (provider === 'phone') return <Phone className="h-3 w-3" />;
@@ -18,20 +29,62 @@ function ProviderIcon({ provider }: { provider: string }) {
 }
 
 export default function StudentsPage() {
-  const { data: studentsData, isLoading } = useListStudents();
+  const { data: studentsData, isLoading, refetch } = useListStudents();
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
   const students = (studentsData as any)?.data ?? [];
+
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  const handleDeleteAll = async () => {
+    setIsDeleting(true);
+    try {
+      const res: any = await customFetch('/students/all', {
+        method: 'DELETE',
+      });
+      toast({
+        title: 'Users Removed',
+        description: `Successfully removed ${res.deletedCount ?? 'all'} student account(s).`,
+      });
+      setConfirmOpen(false);
+      queryClient.invalidateQueries({ queryKey: ['/api/students'] });
+      refetch();
+    } catch (err: any) {
+      toast({
+        title: 'Failed to delete users',
+        description: err?.message || 'An error occurred while deleting users.',
+        variant: 'destructive',
+      });
+    } finally {
+      setIsDeleting(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-3xl font-bold tracking-tight">Students</h1>
           <p className="text-muted-foreground mt-1">
             All registered users from Firebase Authentication.
           </p>
         </div>
-        <div className="text-sm text-muted-foreground bg-muted px-3 py-1.5 rounded-md">
-          {isLoading ? '...' : `${students.length} users`}
+        <div className="flex items-center gap-3">
+          <div className="text-sm text-muted-foreground bg-muted px-3 py-1.5 rounded-md">
+            {isLoading ? '...' : `${students.length} users`}
+          </div>
+          {students.length > 0 && (
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => setConfirmOpen(true)}
+              className="gap-2 shadow-sm"
+            >
+              <Trash2 className="h-4 w-4" />
+              Remove All Users
+            </Button>
+          )}
         </div>
       </div>
 
@@ -98,18 +151,20 @@ export default function StudentsPage() {
                   </TableCell>
                   <TableCell>
                     <span className={`inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${
-                      student.isActive
-                        ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
-                        : 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-400'
+                      student.isActive 
+                        ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' 
+                        : 'bg-destructive/10 text-destructive'
                     }`}>
                       {student.isActive ? 'Active' : 'Disabled'}
                     </span>
                   </TableCell>
                   <TableCell className="text-sm text-muted-foreground">
-                    {student.createdAt ? new Date(student.createdAt).toLocaleDateString('en-IN') : '—'}
+                    {new Date(student.createdAt).toLocaleDateString()}
                   </TableCell>
                   <TableCell className="text-sm text-muted-foreground">
-                    {student.lastSignIn ? new Date(student.lastSignIn).toLocaleDateString('en-IN') : '—'}
+                    {student.lastSignIn 
+                      ? new Date(student.lastSignIn).toLocaleDateString() 
+                      : 'Never'}
                   </TableCell>
                 </TableRow>
               ))
@@ -117,6 +172,50 @@ export default function StudentsPage() {
           </TableBody>
         </Table>
       </div>
+
+      {/* Confirmation Dialog */}
+      <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+        <DialogContent className="sm:max-w-[425px]">
+          <DialogHeader>
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-destructive/10 text-destructive mb-3">
+              <AlertTriangle className="h-6 w-6" />
+            </div>
+            <DialogTitle className="text-center text-xl">Remove All Users?</DialogTitle>
+            <DialogDescription className="text-center pt-2">
+              This action will permanently delete <strong>all registered student accounts ({students.length})</strong> from Firebase Authentication and Firestore profiles. Admin and sub-admin accounts will remain safe.
+              <br /><br />
+              <span className="text-destructive font-semibold">This action cannot be undone.</span>
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2 sm:gap-0 mt-4">
+            <Button
+              variant="outline"
+              onClick={() => setConfirmOpen(false)}
+              disabled={isDeleting}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={handleDeleteAll}
+              disabled={isDeleting}
+              className="gap-2"
+            >
+              {isDeleting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Removing...
+                </>
+              ) : (
+                <>
+                  <Trash2 className="h-4 w-4" />
+                  Yes, Remove All Users
+                </>
+              )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

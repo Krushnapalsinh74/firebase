@@ -114,4 +114,66 @@ router.get("/settings/public-payment", async (_req, res) => {
   }
 });
 
+async function deleteCollection(collectionName: string) {
+  const snap = await firestore.collection(collectionName).get();
+  if (snap.empty) return 0;
+  
+  let count = 0;
+  const batches = [];
+  let currentBatch = firestore.batch();
+  let opCount = 0;
+
+  for (const doc of snap.docs) {
+    currentBatch.delete(doc.ref);
+    opCount++;
+    count++;
+    if (opCount === 450) {
+      batches.push(currentBatch.commit());
+      currentBatch = firestore.batch();
+      opCount = 0;
+    }
+  }
+  if (opCount > 0) {
+    batches.push(currentBatch.commit());
+  }
+  await Promise.all(batches);
+  return count;
+}
+
+// ── POST /settings/reset-all-data — factory reset all educational repository data ─
+router.post("/settings/reset-all-data", requireAuth, async (req, res) => {
+  try {
+    const userRole = (req as any).user?.role;
+    if (userRole !== "admin" && userRole !== "superadmin") {
+      res.status(403).json({ error: "Only admins can perform a factory data reset" });
+      return;
+    }
+
+    const collections = [
+      "questions",
+      "papers",
+      "topics",
+      "chapters",
+      "subjects",
+      "standards",
+      "boards",
+      "generationJobs",
+      "pdfExtractJobs",
+      "activityLogs",
+      "approvals",
+    ];
+
+    const results: Record<string, number> = {};
+    for (const col of collections) {
+      results[col] = await deleteCollection(col);
+    }
+
+    res.json({ success: true, message: "All educational data wiped successfully", results });
+  } catch (error) {
+    console.error("Error resetting data:", error);
+    res.status(500).json({ message: "Failed to reset educational data" });
+  }
+});
+
 export default router;
+

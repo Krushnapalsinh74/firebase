@@ -275,7 +275,7 @@ router.get("/student/curriculum-tree", async (req, res) => {
 
     let subjectsQuery: FirebaseFirestore.Query = firestore.collection("subjects");
     if (standardId) {
-      subjectsQuery = subjectsQuery.where("standardId", "==", Number(standardId));
+      subjectsQuery = subjectsQuery.where("standardId", "in", [Number(standardId), String(standardId)]);
     }
 
     const [subjectsSnap, chaptersSnap, topicsSnap, questionsSnap] = await Promise.all([

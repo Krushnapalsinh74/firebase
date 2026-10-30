@@ -14,6 +14,14 @@
         "region": "asia-south1"
       },
       {
+        "source": "/kparkadmin/**",
+        "destination": "/kparkadmin/index.html"
+      },
+      {
+        "source": "/kparkadmin",
+        "destination": "/kparkadmin/index.html"
+      },
+      {
         "source": "**",
         "destination": "/index.html"
       }

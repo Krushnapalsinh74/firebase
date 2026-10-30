@@ -8,7 +8,7 @@ interface AuthGuardProps {
 }
 
 export function AuthGuard({ children }: AuthGuardProps) {
-  const [location, setLocation] = useLocation();
+  const [, setLocation] = useLocation();
   const token = useAuthStore((state) => state.token);
   const setUser = useAuthStore((state) => state.setUser);
   
@@ -32,6 +32,11 @@ export function AuthGuard({ children }: AuthGuardProps) {
       useAuthStore.getState().logout();
       setLocation('/login', { replace: true });
     } else if (user) {
+      if ((user as any).role === 'student') {
+        useAuthStore.getState().logout();
+        setLocation('/login', { replace: true });
+        return;
+      }
       setUser(user);
     }
   }, [user, isError, setLocation, setUser]);

@@ -41,12 +41,12 @@ import { useAuthStore } from '@/hooks/use-auth';
 
 type AccessScope = "all" | "board" | "standard" | "subject" | "chapter";
 
-export default function PlansPage() {
+export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plans' | 'history' } = {}) {
   const queryClient = useQueryClient();
   const { toast } = useToast();
   const user = useAuthStore((s) => s.user);
 
-  const [activeTab, setActiveTab] = useState<'plans' | 'history'>('plans');
+  const [activeTab, setActiveTab] = useState<'plans' | 'history'>(defaultTab);
   const [isDialogOpen, setIsDialogOpen] = useState(false);
   const [editingPlan, setEditingPlan] = useState<Plan | null>(null);
   const [purchasingPlanId, setPurchasingPlanId] = useState<number | null>(null);
