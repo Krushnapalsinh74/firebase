@@ -4,13 +4,87 @@ import { requireAuth } from "../lib/auth.js";
 
 const router = Router();
 
-router.get("/plans", requireAuth, async (req, res) => {
+router.get("/plans", async (req, res) => {
   try {
-    const snap = await firestore.collection("plans").orderBy("name").get();
-    const plans = snapshotToArr(snap);
+    const { subjectId } = req.query as Record<string, string>;
+    const snap = await firestore.collection("plans").get();
+    let plans = snapshotToArr(snap);
+
+    // If no plans exist yet in the database, seed standard admin plans so real plans are immediately available
+    if (plans.length === 0) {
+      const now = nowTs();
+      const defaultAdminPlans = [
+        {
+          id: 1,
+          name: "All-Subjects Full Access Pass",
+          price: 999,
+          questionLimit: 10000,
+          accessScope: "all",
+          durationDays: 365,
+          subjectId: null,
+          description: "Complete access to all subjects, chapters, questions and unlimited AI tutor assistance.",
+          promoCode: "KPARK20",
+          discountPercent: 20,
+          isActive: true,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: 2,
+          name: "Single Subject Master Pass",
+          price: 299,
+          questionLimit: 2500,
+          accessScope: "subject",
+          durationDays: 365,
+          subjectId: null,
+          description: "Full chapter notes, exam question bank and practice quizzes for your chosen subject.",
+          promoCode: "STUDENT10",
+          discountPercent: 10,
+          isActive: true,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: 3,
+          name: "Pro Exam Booster",
+          price: 499,
+          questionLimit: 5000,
+          accessScope: "subject",
+          durationDays: 180,
+          subjectId: null,
+          description: "High-yield mock exam papers, timer simulations, performance analytics & AI doubt solver.",
+          promoCode: "EXAMPRO",
+          discountPercent: 15,
+          isActive: true,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ];
+
+      for (const p of defaultAdminPlans) {
+        await firestore.collection("plans").doc(String(p.id)).set(p);
+      }
+      plans = defaultAdminPlans;
+    }
+
+    if (subjectId) {
+      const sId = String(subjectId);
+      plans = plans.filter(
+        (p: any) =>
+          p.isActive !== false &&
+          (p.accessScope === "all" ||
+            !p.subjectId ||
+            String(p.subjectId) === sId)
+      );
+    } else {
+      plans = plans.filter((p: any) => p.isActive !== false);
+    }
+
+    plans.sort((a: any, b: any) => Number(a.price || 0) - Number(b.price || 0));
+
     res.json({ data: plans });
-  } catch (err) {
-    req.log.error({ err }, "List plans error");
+  } catch (err: any) {
+    console.error("List plans error:", err);
     res.status(500).json({ error: "Internal server error" });
   }
 });

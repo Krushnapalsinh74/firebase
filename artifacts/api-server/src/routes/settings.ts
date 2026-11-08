@@ -114,6 +114,63 @@ router.get("/settings/public-payment", async (_req, res) => {
   }
 });
 
+// Public settings endpoint for student mobile/web app (matches eduApi.getSettings / useAppSettings)
+router.get("/settings", async (_req, res) => {
+  try {
+    const paymentSnap = await firestore.collection("settings").doc("payment").get();
+    const paymentData = paymentSnap.exists ? paymentSnap.data() : {};
+
+    const generalSnap = await firestore.collection("settings").doc("general").get();
+    const generalData = generalSnap.exists ? generalSnap.data() : {};
+
+    const razorpayKey = (paymentData?.razorpayKeyId as string) || "";
+
+    res.json({
+      appName: (generalData?.appName as string) || "Knowledge Park",
+      razorpayKeyId: razorpayKey,
+      razorpayKey: razorpayKey,
+      paymentGateway: "razorpay",
+      premiumPrice: (generalData?.premiumPrice as number) ?? 499,
+      premiumCurrency: (generalData?.premiumCurrency as string) || "INR",
+      aiApiKey: (generalData?.aiApiKey as string) || "",
+      testAccountEmail: (paymentData?.testAccountEmail as string) || "",
+      isConfigured: Boolean(paymentData?.razorpayKeyId && paymentData?.razorpayKeySecret),
+      ...generalData,
+      razorpayKeySecret: undefined,
+      webhookSecret: undefined,
+    });
+  } catch (error) {
+    console.error("Error fetching app settings:", error);
+    res.json({
+      appName: "Knowledge Park",
+      razorpayKeyId: "",
+      razorpayKey: "",
+      paymentGateway: "razorpay",
+      premiumPrice: 499,
+      premiumCurrency: "INR",
+      aiApiKey: "",
+    });
+  }
+});
+
+router.put("/settings", requireAuth, async (req, res) => {
+  try {
+    const { appName, premiumPrice, premiumCurrency, aiApiKey } = req.body;
+    const docRef = firestore.collection("settings").doc("general");
+    const updates: Record<string, any> = {};
+    if (appName !== undefined) updates.appName = appName;
+    if (premiumPrice !== undefined) updates.premiumPrice = Number(premiumPrice);
+    if (premiumCurrency !== undefined) updates.premiumCurrency = premiumCurrency;
+    if (aiApiKey !== undefined) updates.aiApiKey = aiApiKey;
+
+    await docRef.set(updates, { merge: true });
+    res.json({ success: true, ...updates });
+  } catch (error) {
+    console.error("Error updating settings:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
 async function deleteCollection(collectionName: string) {
   const snap = await firestore.collection(collectionName).get();
   if (snap.empty) return 0;

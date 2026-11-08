@@ -78,18 +78,18 @@ router.post("/payments/test-keys", requireAuth, async (req, res) => {
   }
 });
 
-// ── POST /payments/order — Create Razorpay Order ─────────────────────────────
-router.post("/payments/order", requireAuth, async (req, res) => {
+// ── POST /payments/order & /payments/create-order — Create Razorpay Order ───
+router.post(["/payments/order", "/payments/create-order"], async (req, res) => {
   try {
-    const { planId, promoCode } = req.body;
+    const { planId, promoCode, email, studentEmail, studentName } = req.body;
     const user = (req as any).user;
-    if (!user) {
-      res.status(401).json({ error: "Unauthorized" });
+    const userEmail = user?.email || email || studentEmail || "student@kpark.com";
+    const userId = user?.userId || user?.id || user?.uid || userEmail.replace(/[^a-zA-Z0-9]/g, "_");
+
+    if (!planId) {
+      res.status(400).json({ error: "planId is required" });
       return;
     }
-
-    const userId = user.userId || user.id || user.uid;
-    const userEmail = user.email || "";
 
     const doc = await firestore.collection("plans").doc(String(planId)).get();
     const plan = docToObj(doc) as any;
@@ -170,11 +170,12 @@ router.post("/payments/order", requireAuth, async (req, res) => {
 });
 
 // ── POST /payments/verify — Verify Razorpay Payment & Activate Plan ───────────
-router.post("/payments/verify", requireAuth, async (req, res) => {
+router.post("/payments/verify", async (req, res) => {
   try {
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, email, studentEmail } = req.body;
     const user = (req as any).user;
-    const userId = user?.userId || user?.id || user?.uid;
+    const userEmail = user?.email || email || studentEmail || "";
+    const userId = user?.userId || user?.id || user?.uid || (userEmail ? userEmail.replace(/[^a-zA-Z0-9]/g, "_") : null);
 
     const config = await getPaymentConfig();
     if (!config.razorpayKeySecret) {

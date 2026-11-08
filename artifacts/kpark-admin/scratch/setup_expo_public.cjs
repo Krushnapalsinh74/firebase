@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 
-const expoDist = 'C:\\Users\\AE\\firebase\\artifacts\\kpark-admin\\scratch\\expo-dist';
+const expoDist = 'C:\\Users\\AE\\Mobile-Asset-Hub\\artifacts\\mobile\\dist';
 const pubDist = 'C:\\Users\\AE\\firebase\\artifacts\\kpark-admin\\dist\\public';
 const srcPublic = 'C:\\Users\\AE\\firebase\\artifacts\\kpark-admin\\public';
 
