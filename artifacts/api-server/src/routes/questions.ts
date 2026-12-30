@@ -1,6 +1,5 @@
 import { Router } from "express";
-import { FieldValue } from "@google-cloud/firestore";
-import { firestore, docToObj, snapshotToArr, nowTs, toTs, nextId } from "@workspace/db";
+import { firestore, docToObj, snapshotToArr, nowTs, toTs, nextId, FieldValue } from "@workspace/db";
 import { requireAuth } from "../lib/auth.js";
 import { logActivity } from "../lib/audit.js";
 import { verifyPlanBeforeAccess, consumeQuestionQuota, PlanAccessError } from "../lib/subscription.js";

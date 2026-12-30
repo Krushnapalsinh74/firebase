@@ -1,5 +1,4 @@
 import { Router } from "express";
-import { FieldValue } from "@google-cloud/firestore";
 import { firestore, nextId, docToObj, snapshotToArr, nowTs } from "@workspace/db";
 import { requireAuth } from "../lib/auth.js";
 import {
@@ -158,8 +157,9 @@ router.post("/subjects/link", requireAuth, async (req, res) => {
       const sData = snap.data() as any;
       if (String(sData.standardId) === String(resolvedTargetStdId)) continue;
       if (idListContains(sData.linkedStandardIds, resolvedTargetStdId)) continue;
+      const currentLinked = Array.isArray(sData.linkedStandardIds) ? sData.linkedStandardIds : [];
       await ref.update({
-        linkedStandardIds: FieldValue.arrayUnion(resolvedTargetStdId),
+        linkedStandardIds: [...currentLinked, resolvedTargetStdId],
         updatedAt: now,
       });
       linkedCount++;
