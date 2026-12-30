@@ -121,7 +121,7 @@ export default function HierarchyPage() {
 }
 
 function BoardsTab({ onSelectBoard }: { onSelectBoard: (id: number) => void }) {
-  const { data, isLoading } = useListBoards();
+  const { data, isLoading } = useListBoards({ limit: 500 });
   const deleteBoard = useDeleteBoard();
   const createBoard = useCreateBoard();
   const queryClient = useQueryClient();
@@ -260,8 +260,8 @@ function BoardsTab({ onSelectBoard }: { onSelectBoard: (id: number) => void }) {
 }
 
 function StandardsTab({ boardId, onSelectStandard }: { boardId?: string | number, onSelectStandard: (id: string | number) => void }) {
-  const { data, isLoading } = useListStandards({ boardId: boardId ? Number(boardId) : undefined });
-  const { data: boardsData } = useListBoards();
+  const { data, isLoading } = useListStandards({ boardId: boardId ? Number(boardId) : undefined, limit: 500 });
+  const { data: boardsData } = useListBoards({ limit: 500 });
   const createStandard = useCreateStandard();
   const deleteStandard = useDeleteStandard();
   const queryClient = useQueryClient();
@@ -271,7 +271,7 @@ function StandardsTab({ boardId, onSelectStandard }: { boardId?: string | number
     deleteStandard.mutate({ id }, {
       onSuccess: () => {
         toast({ title: 'Standard deleted' });
-        queryClient.invalidateQueries({ queryKey: getListStandardsQueryKey({ boardId: boardId ? Number(boardId) : undefined }) });
+        queryClient.invalidateQueries({ queryKey: getListStandardsQueryKey() });
       },
       onError: (err) => {
         toast({ variant: 'destructive', title: 'Failed to delete standard', description: err.message });
@@ -294,7 +294,7 @@ function StandardsTab({ boardId, onSelectStandard }: { boardId?: string | number
       {
         onSuccess: () => {
           toast({ title: 'Standard created!' });
-          queryClient.invalidateQueries({ queryKey: getListStandardsQueryKey({ boardId: parseInt(selectedBoard) }) });
+          queryClient.invalidateQueries({ queryKey: getListStandardsQueryKey() });
           setDialogOpen(false);
           setName(''); setLevel('');
         },
@@ -412,8 +412,8 @@ function StandardsTab({ boardId, onSelectStandard }: { boardId?: string | number
 }
 
 function SubjectsTab({ standardId, onSelectSubject }: { standardId?: string | number, onSelectSubject: (id: string | number) => void }) {
-  const { data, isLoading } = useListSubjects({ standardId: standardId ? Number(standardId) : undefined });
-  const { data: standardsData } = useListStandards({});
+  const { data, isLoading } = useListSubjects({ standardId: standardId ? Number(standardId) : undefined, limit: 500 });
+  const { data: standardsData } = useListStandards({ limit: 500 });
   const createSubject = useCreateSubject();
   const deleteSubject = useDeleteSubject();
   const queryClient = useQueryClient();
@@ -564,8 +564,8 @@ function SubjectsTab({ standardId, onSelectSubject }: { standardId?: string | nu
 }
 
 function ChaptersTab({ subjectId, onSelectChapter }: { subjectId?: string | number, onSelectChapter: (id: string | number) => void }) {
-  const { data, isLoading } = useListChapters({ subjectId: subjectId ? Number(subjectId) : undefined });
-  const { data: subjectsData } = useListSubjects({});
+  const { data, isLoading } = useListChapters({ subjectId: subjectId ? Number(subjectId) : undefined, limit: 500 });
+  const { data: subjectsData } = useListSubjects({ limit: 500 });
   const { data: syllabusCategories } = useListChapterSyllabusCategories();
   const createChapter = useCreateChapter();
   const deleteChapter = useDeleteChapter();
@@ -792,8 +792,8 @@ function ChaptersTab({ subjectId, onSelectChapter }: { subjectId?: string | numb
 }
 
 function TopicsTab({ chapterId }: { chapterId?: string | number }) {
-  const { data, isLoading } = useListTopics({ chapterId: chapterId ? Number(chapterId) : undefined, limit: 100 });
-  const { data: chaptersData } = useListChapters({});
+  const { data, isLoading } = useListTopics({ chapterId: chapterId ? Number(chapterId) : undefined, limit: 500 });
+  const { data: chaptersData } = useListChapters({ limit: 500 });
   const deleteTopic = useDeleteTopic();
   const createTopic = useCreateTopic();
   const queryClient = useQueryClient();

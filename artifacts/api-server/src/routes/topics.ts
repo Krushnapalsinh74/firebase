@@ -7,9 +7,9 @@ const router = Router();
 
 router.get("/topics", requireAuth, async (req, res) => {
   try {
-    const { chapterId, search, page = "1", limit = "20" } = req.query as Record<string, string>;
+    const { chapterId, search, page = "1", limit = "500" } = req.query as Record<string, string>;
     const pageNum = Math.max(1, parseInt(page) || 1);
-    const limitNum = Math.min(200, Math.max(1, parseInt(limit) || 20));
+    const limitNum = Math.min(1000, Math.max(1, parseInt(limit) || 500));
 
     let query: FirebaseFirestore.Query = firestore.collection("topics");
     if (chapterId) { const n = parseInt(chapterId); query = query.where("chapterId", "==", isNaN(n) ? chapterId : n); }

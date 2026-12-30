@@ -53,7 +53,7 @@ export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plan
   const [purchasingPlanId, setPurchasingPlanId] = useState<number | null>(null);
 
   const { data: plansData, isLoading } = useListPlans();
-  const { data: boardsData } = useListBoards();
+  const { data: boardsData } = useListBoards({ limit: 500 });
 
   // Fetch payment history
   const { data: historyData, isLoading: isHistoryLoading, refetch: refetchHistory } = useQuery({
@@ -82,15 +82,15 @@ export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plan
   });
 
   const { data: standardsData } = useListStandards(
-    { boardId: formData.boardId ? Number(formData.boardId) : undefined }
+    { boardId: formData.boardId ? Number(formData.boardId) : undefined, limit: 500 }
   );
 
   const { data: subjectsData } = useListSubjects(
-    { standardId: formData.standardId ? Number(formData.standardId) : undefined }
+    { standardId: formData.standardId ? Number(formData.standardId) : undefined, limit: 500 }
   );
 
   const { data: chaptersData } = useListChapters(
-    { subjectId: formData.subjectId ? Number(formData.subjectId) : undefined }
+    { subjectId: formData.subjectId ? Number(formData.subjectId) : undefined, limit: 500 }
   );
 
   const createMutation = useCreatePlan({

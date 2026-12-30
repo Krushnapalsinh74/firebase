@@ -83,11 +83,11 @@ export default function GeneratePage() {
   const diagramModel = useWatch({ control: form.control, name: 'diagramModel' });
   const providerId = useWatch({ control: form.control, name: 'providerId' });
 
-  const { data: boards } = useListBoards();
-  const { data: standards } = useListStandards({ boardId: boardId ? Number(boardId) : undefined });
-  const { data: subjects } = useListSubjects({ standardId: standardId ? Number(standardId) : undefined });
-  const { data: chapters } = useListChapters({ subjectId: subjectId ? Number(subjectId) : undefined });
-  const { data: topics } = useListTopics({ chapterId: chapterId ? Number(chapterId) : undefined });
+  const { data: boards } = useListBoards({ limit: 500 });
+  const { data: standards } = useListStandards({ boardId: boardId ? Number(boardId) : undefined, limit: 500 });
+  const { data: subjects } = useListSubjects({ standardId: standardId ? Number(standardId) : undefined, limit: 500 });
+  const { data: chapters } = useListChapters({ subjectId: subjectId ? Number(subjectId) : undefined, limit: 500 });
+  const { data: topics } = useListTopics({ chapterId: chapterId ? Number(chapterId) : undefined, limit: 500 });
   const { data: providers } = useListAiProviders();
   const { data: questionTypes } = useListQuestionTypes();
 

@@ -104,11 +104,11 @@ export default function QuestionsPage() {
   const [chapterId, setChapterId] = useState<number | undefined>();
   const [topicId, setTopicId] = useState<number | undefined>();
 
-  const { data: boards } = useListBoards();
-  const { data: standards } = useListStandards({ boardId });
-  const { data: subjects } = useListSubjects({ standardId });
-  const { data: chapters } = useListChapters({ subjectId });
-  const { data: topics } = useListTopics({ chapterId });
+  const { data: boards } = useListBoards({ limit: 500 });
+  const { data: standards } = useListStandards({ boardId, limit: 500 });
+  const { data: subjects } = useListSubjects({ standardId, limit: 500 });
+  const { data: chapters } = useListChapters({ subjectId, limit: 500 });
+  const { data: topics } = useListTopics({ chapterId, limit: 500 });
 
   const onBoardChange = (v: string) => {
     setBoardId(v === '__all__' ? undefined : Number(v));

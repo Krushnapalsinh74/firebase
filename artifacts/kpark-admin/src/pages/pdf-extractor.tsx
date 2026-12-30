@@ -774,14 +774,14 @@ export default function PdfExtractorPage() {
   }, [dbQuestionTypes]);
 
   // Hierarchy Data
-  const { data: boards } = useListBoards();
+  const { data: boards } = useListBoards({ limit: 500 });
   const [selectedBoardId, setSelectedBoardId] = useState<string>('');
   const { data: standards } = useListStandards(
-    selectedBoardId ? { boardId: parseInt(selectedBoardId) } : undefined
+    selectedBoardId ? { boardId: parseInt(selectedBoardId), limit: 500 } : { limit: 500 }
   );
   const [selectedStandardId, setSelectedStandardId] = useState<string>('');
   const { data: subjects, refetch: refetchSubjects } = useListSubjects(
-    selectedStandardId ? { standardId: parseInt(selectedStandardId) } : undefined
+    selectedStandardId ? { standardId: parseInt(selectedStandardId), limit: 500 } : { limit: 500 }
   );
   const [selectedSubjectId, setSelectedSubjectId] = useState<string>('');
   const [selectedChapterId, setSelectedChapterId] = useState<string>('');
