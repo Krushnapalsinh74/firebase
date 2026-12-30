@@ -1,7 +1,9 @@
 import { Router } from "express";
+import { FieldValue } from "@google-cloud/firestore";
 import { firestore, nextId, nextNIds, docToObj, snapshotToArr, nowTs } from "@workspace/db";
 import { requireAuth, simpleDecrypt } from "../lib/auth.js";
 import { callAIWithTokens, extractJsonObject, parseJSON } from "../lib/pipeline.js";
+import { idListContains, parseIdToken, queryChaptersForSubjects } from "../lib/hierarchyLinks.js";
 
 const router = Router();
 
@@ -11,10 +13,17 @@ router.get("/chapters", requireAuth, async (req, res) => {
     const pageNum = Math.max(1, parseInt(page) || 1);
     const limitNum = Math.min(1000, Math.max(1, parseInt(limit) || 500));
 
-    let query: FirebaseFirestore.Query = firestore.collection("chapters");
-    if (subjectId) { const n = parseInt(subjectId); query = query.where("subjectId", "==", isNaN(n) ? subjectId : n); }
-    if (syllabus && syllabus !== "__none__") query = query.where("syllabus", "==", syllabus);
-    let chapters = snapshotToArr(await query.get()) as any[];
+    let chapters: any[];
+    if (subjectId) {
+      chapters = await queryChaptersForSubjects([subjectId]);
+      if (syllabus && syllabus !== "__none__") {
+        chapters = chapters.filter((c) => c.syllabus === syllabus);
+      }
+    } else {
+      let query: FirebaseFirestore.Query = firestore.collection("chapters");
+      if (syllabus && syllabus !== "__none__") query = query.where("syllabus", "==", syllabus);
+      chapters = snapshotToArr(await query.get()) as any[];
+    }
     chapters.sort((a, b) => (a.orderIndex ?? 0) - (b.orderIndex ?? 0));
 
     if (syllabus === "__none__") {
@@ -22,7 +31,7 @@ router.get("/chapters", requireAuth, async (req, res) => {
     }
     if (search) {
       const q = search.toLowerCase();
-      chapters = chapters.filter((c) => c.name.toLowerCase().includes(q));
+      chapters = chapters.filter((c) => String(c.name ?? "").toLowerCase().includes(q));
     }
 
     const total = chapters.length;
@@ -30,13 +39,28 @@ router.get("/chapters", requireAuth, async (req, res) => {
 
     const withCounts = await Promise.all(
       page_chapters.map(async (c) => {
-        const subjectDoc = c.subjectId ? await firestore.collection("subjects").doc(String(c.subjectId)).get() : null;
-        const subjectName = subjectDoc?.exists ? subjectDoc.data()?.name ?? null : null;
-        const [topicCnt, qCnt] = await Promise.all([
+        const displaySubId = subjectId || c.subjectId;
+        const [subjectDoc, primarySubDoc, topicCnt, qCnt] = await Promise.all([
+          displaySubId ? firestore.collection("subjects").doc(String(displaySubId)).get() : Promise.resolve(null),
+          subjectId && String(c.subjectId) !== String(subjectId) && c.subjectId
+            ? firestore.collection("subjects").doc(String(c.subjectId)).get()
+            : Promise.resolve(null),
           firestore.collection("topics").where("chapterId", "==", c.id).get().then((r) => r.size),
           firestore.collection("questions").where("chapterId", "==", c.id).get().then((r) => r.size),
         ]);
-        return { ...c, subjectName, topicsCount: topicCnt, questionsCount: qCnt };
+        const subjectName = subjectDoc?.exists ? subjectDoc.data()?.name ?? null : null;
+        const primarySubjectName = primarySubDoc?.exists ? primarySubDoc.data()?.name ?? null : subjectName;
+        const isLinked = Boolean(subjectId && String(c.subjectId) !== String(subjectId));
+        return {
+          ...c,
+          isLinked,
+          linkedSubjectIds: Array.isArray(c.linkedSubjectIds) ? c.linkedSubjectIds : [],
+          subjectName,
+          primarySubjectId: c.subjectId ?? null,
+          primarySubjectName,
+          topicsCount: topicCnt,
+          questionsCount: qCnt,
+        };
       })
     );
 
@@ -296,6 +320,81 @@ router.post("/chapters/bulk", requireAuth, async (req, res) => {
     res.status(201).json({ saved: inserted.length, chapters: inserted });
   } catch (err) {
     req.log.error({ err }, "Bulk save chapters error");
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// Link existing chapter(s) into another subject without duplicating chapters, topics, or questions
+router.post("/chapters/link", requireAuth, async (req, res) => {
+  try {
+    const { chapterIds, targetSubjectId } = req.body as {
+      chapterIds: Array<string | number>;
+      targetSubjectId: string | number;
+    };
+    if (!targetSubjectId || !Array.isArray(chapterIds) || chapterIds.length === 0) {
+      res.status(400).json({ error: "targetSubjectId and chapterIds array are required" });
+      return;
+    }
+
+    const subDoc = await firestore.collection("subjects").doc(String(targetSubjectId)).get();
+    if (!subDoc.exists) {
+      res.status(404).json({ error: "Target subject not found" });
+      return;
+    }
+    const resolvedTargetSubId = parseIdToken(subDoc.data()?.id ?? targetSubjectId);
+    const now = nowTs();
+    let linkedCount = 0;
+
+    for (const rawChapId of chapterIds) {
+      const ref = firestore.collection("chapters").doc(String(rawChapId));
+      const snap = await ref.get();
+      if (!snap.exists) continue;
+      const cData = snap.data() as any;
+      if (String(cData.subjectId) === String(resolvedTargetSubId)) continue;
+      if (idListContains(cData.linkedSubjectIds, resolvedTargetSubId)) continue;
+      await ref.update({
+        linkedSubjectIds: FieldValue.arrayUnion(resolvedTargetSubId),
+        updatedAt: now,
+      });
+      linkedCount++;
+    }
+
+    res.json({ success: true, linkedCount, targetSubjectId: resolvedTargetSubId });
+  } catch (err) {
+    req.log.error({ err }, "Link chapters error");
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// Unlink a shared chapter from a target subject (preserves original chapter, topics, and questions)
+router.post("/chapters/unlink", requireAuth, async (req, res) => {
+  try {
+    const { chapterId, subjectId } = req.body as {
+      chapterId: string | number;
+      subjectId: string | number;
+    };
+    if (!chapterId || !subjectId) {
+      res.status(400).json({ error: "chapterId and subjectId are required" });
+      return;
+    }
+    const ref = firestore.collection("chapters").doc(String(chapterId));
+    const snap = await ref.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: "Chapter not found" });
+      return;
+    }
+    const cData = snap.data() as any;
+    if (String(cData.subjectId) === String(subjectId)) {
+      res.status(400).json({ error: "Cannot unlink primary subject; delete the chapter instead." });
+      return;
+    }
+    const nextLinked = (Array.isArray(cData.linkedSubjectIds) ? cData.linkedSubjectIds : []).filter(
+      (id: unknown) => String(id) !== String(subjectId),
+    );
+    await ref.update({ linkedSubjectIds: nextLinked, updatedAt: nowTs() });
+    res.json({ success: true });
+  } catch (err) {
+    req.log.error({ err }, "Unlink chapter error");
     res.status(500).json({ error: "Internal server error" });
   }
 });

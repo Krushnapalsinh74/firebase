@@ -36,6 +36,9 @@ router.get("/user/profile", async (req, res) => {
       standardId: data.standardId ?? null,
       standardName: data.standardName ?? null,
       preferredLanguage: data.preferredLanguage || "en",
+      preferredLanguages: Array.isArray(data.preferredLanguages)
+        ? data.preferredLanguages.map(String).filter(Boolean).slice(0, 2)
+        : null,
       role: data.role,
     });
   } catch (err) {
@@ -45,11 +48,15 @@ router.get("/user/profile", async (req, res) => {
 });
 
 router.post("/user/profile", async (req, res) => {
-  const { email, name, phone, preferredLanguage, boardId, boardName, standardId, standardName } = req.body ?? {};
+  const { email, name, phone, preferredLanguage, preferredLanguages, boardId, boardName, standardId, standardName } = req.body ?? {};
   if (!email) {
     res.status(400).json({ error: "email is required" });
     return;
   }
+
+  const normalizedLangs = Array.isArray(preferredLanguages)
+    ? Array.from(new Set(preferredLanguages.map((l: unknown) => String(l ?? "").trim().toLowerCase()).filter(Boolean))).slice(0, 2)
+    : null;
 
   try {
     const normalizedEmail = String(email).toLowerCase().trim();
@@ -74,7 +81,10 @@ router.post("/user/profile", async (req, res) => {
         updates.phone = String(phone).trim();
         updates.phoneNumber = String(phone).trim();
       }
-      if (preferredLanguage != null && preferredLanguage !== "") {
+      if (normalizedLangs && normalizedLangs.length > 0) {
+        updates.preferredLanguages = normalizedLangs;
+        updates.preferredLanguage = normalizedLangs[0];
+      } else if (preferredLanguage != null && preferredLanguage !== "") {
         updates.preferredLanguage = String(preferredLanguage);
       }
       if (clearAcademic) {
@@ -99,7 +109,8 @@ router.post("/user/profile", async (req, res) => {
         name: name != null ? String(name) : "",
         phone: phone != null && phone !== "" ? String(phone).trim() : null,
         phoneNumber: phone != null && phone !== "" ? String(phone).trim() : null,
-        preferredLanguage: preferredLanguage || "en",
+        preferredLanguage: normalizedLangs?.[0] || preferredLanguage || "en",
+        ...(normalizedLangs && normalizedLangs.length > 0 ? { preferredLanguages: normalizedLangs } : {}),
         boardId: boardId != null ? String(boardId) : null,
         boardName: boardName != null ? String(boardName) : null,
         standardId: standardId != null ? String(standardId) : null,

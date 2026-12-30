@@ -12,6 +12,11 @@ import {
   markQuestionsSeenByTopic,
   resetUserSeenTopicRanges,
 } from "../lib/questionSeen.js";
+import {
+  fetchQuestionsForHierarchyFilter,
+  idListContains,
+  querySubjectsForStandards,
+} from "../lib/hierarchyLinks.js";
 
 const router = Router();
 
@@ -121,6 +126,9 @@ router.post("/student/auth/google", async (req, res) => {
         standardId: studentUser.standardId ?? null,
         standardName: studentUser.standardName ?? null,
         preferredLanguage: studentUser.preferredLanguage || "en",
+        preferredLanguages: Array.isArray(studentUser.preferredLanguages)
+          ? studentUser.preferredLanguages.map(String).filter(Boolean).slice(0, 2)
+          : null,
       },
       isNewUser: !studentUser.boardId || !studentUser.standardId,
     });
@@ -143,6 +151,7 @@ router.post("/student/auth/register", async (req, res) => {
       standardId,
       standardName,
       preferredLanguage = "en",
+      preferredLanguages,
     } = req.body as {
       name?: string;
       email?: string;
@@ -153,7 +162,11 @@ router.post("/student/auth/register", async (req, res) => {
       standardId?: string | number | null;
       standardName?: string | null;
       preferredLanguage?: string;
+      preferredLanguages?: string[];
     };
+    const normalizedLangs = Array.isArray(preferredLanguages)
+      ? Array.from(new Set(preferredLanguages.map((l) => String(l ?? "").trim().toLowerCase()).filter(Boolean))).slice(0, 2)
+      : null;
 
     const cleanName = String(name || "").trim();
     const cleanEmail = String(email || "").trim().toLowerCase();
@@ -186,7 +199,8 @@ router.post("/student/auth/register", async (req, res) => {
         phoneNumber: cleanPhone || existing.phoneNumber || null,
         passwordHash,
         authProvider: existing.authProvider || "password",
-        preferredLanguage: preferredLanguage || existing.preferredLanguage || "en",
+        preferredLanguage: normalizedLangs?.[0] || preferredLanguage || existing.preferredLanguage || "en",
+        ...(normalizedLangs && normalizedLangs.length > 0 ? { preferredLanguages: normalizedLangs } : {}),
         updatedAt: now,
       };
       if (boardId) updates.boardId = String(boardId);
@@ -211,7 +225,8 @@ router.post("/student/auth/register", async (req, res) => {
         boardName: boardName ? String(boardName) : null,
         standardId: standardId ? String(standardId) : null,
         standardName: standardName ? String(standardName) : null,
-        preferredLanguage: preferredLanguage || "en",
+        preferredLanguage: normalizedLangs?.[0] || preferredLanguage || "en",
+        ...(normalizedLangs && normalizedLangs.length > 0 ? { preferredLanguages: normalizedLangs } : {}),
         isActive: true,
         createdAt: now,
         updatedAt: now,
@@ -255,6 +270,9 @@ router.post("/student/auth/register", async (req, res) => {
         standardId: studentUser.standardId ?? null,
         standardName: studentUser.standardName ?? null,
         preferredLanguage: studentUser.preferredLanguage || "en",
+        preferredLanguages: Array.isArray(studentUser.preferredLanguages)
+          ? studentUser.preferredLanguages.map(String).filter(Boolean).slice(0, 2)
+          : null,
       },
       isNewUser: !studentUser.boardId || !studentUser.standardId,
     });
@@ -282,6 +300,9 @@ router.get("/student/me", requireAuth, async (req, res) => {
       boardId: studentUser.boardId ?? null,
       standardId: studentUser.standardId ?? null,
       preferredLanguage: studentUser.preferredLanguage || "en",
+      preferredLanguages: Array.isArray(studentUser.preferredLanguages)
+        ? studentUser.preferredLanguages.map(String).filter(Boolean).slice(0, 2)
+        : null,
       isNewUser: !studentUser.boardId || !studentUser.standardId,
     });
   } catch (err: any) {
@@ -294,12 +315,22 @@ router.get("/student/me", requireAuth, async (req, res) => {
 router.post("/student/preferences", requireAuth, async (req, res) => {
   try {
     const caller = (req as any).user;
-    const { boardId, standardId, preferredLanguage } = req.body;
+    const { boardId, standardId, preferredLanguage, preferredLanguages } = req.body;
 
     const updates: Record<string, any> = { updatedAt: nowTs() };
     if (boardId !== undefined) updates.boardId = boardId ? Number(boardId) : null;
     if (standardId !== undefined) updates.standardId = standardId ? Number(standardId) : null;
-    if (preferredLanguage) updates.preferredLanguage = preferredLanguage;
+    if (Array.isArray(preferredLanguages)) {
+      const normalized = Array.from(
+        new Set(preferredLanguages.map((l: unknown) => String(l ?? "").trim().toLowerCase()).filter(Boolean)),
+      ).slice(0, 2);
+      if (normalized.length > 0) {
+        updates.preferredLanguages = normalized;
+        updates.preferredLanguage = normalized[0];
+      }
+    } else if (preferredLanguage) {
+      updates.preferredLanguage = preferredLanguage;
+    }
 
     await firestore.collection("users").doc(String(caller.userId)).update(updates);
 
@@ -333,36 +364,50 @@ router.get("/student/questions", requireAuth, async (req, res) => {
 
     const caller = (req as any).user;
     const isPrivileged = caller?.role === "admin" || caller?.role === "superadmin";
-    let resolvedBoardId: string | number | undefined = boardId;
-    let resolvedStandardId: string | number | undefined = standardId;
-    let resolvedSubjectId: string | number | undefined = subjectId;
-    let resolvedChapterId: string | number | undefined = chapterId;
+    const resolvedBoardIds = new Set<string>(boardId ? [String(boardId)] : []);
+    const resolvedStandardIds = new Set<string>(standardId ? [String(standardId)] : []);
+    const resolvedSubjectIds = new Set<string>(subjectId ? [String(subjectId)] : []);
+    const resolvedChapterIds = new Set<string>(chapterId ? [String(chapterId)] : []);
     if (!isPrivileged) {
       if (topicId) {
         const topDoc = await firestore.collection("topics").doc(String(topicId)).get().catch(() => null);
         if (topDoc?.exists) {
           const td = topDoc.data() || {};
-          if (!resolvedChapterId && td.chapterId != null) resolvedChapterId = td.chapterId;
-          if (!resolvedSubjectId && td.subjectId != null) resolvedSubjectId = td.subjectId;
-          if (!resolvedStandardId && td.standardId != null) resolvedStandardId = td.standardId;
-          if (!resolvedBoardId && td.boardId != null) resolvedBoardId = td.boardId;
+          if (td.chapterId != null) resolvedChapterIds.add(String(td.chapterId));
+          if (td.subjectId != null && !subjectId) resolvedSubjectIds.add(String(td.subjectId));
+          if (td.standardId != null && !standardId) resolvedStandardIds.add(String(td.standardId));
+          if (td.boardId != null && !boardId) resolvedBoardIds.add(String(td.boardId));
         }
       }
-      if (resolvedChapterId && (!resolvedSubjectId || !resolvedStandardId || !resolvedBoardId)) {
-        const chapDoc = await firestore.collection("chapters").doc(String(resolvedChapterId)).get().catch(() => null);
-        if (chapDoc?.exists) {
-          const cd = chapDoc.data() || {};
-          if (!resolvedSubjectId && cd.subjectId != null) resolvedSubjectId = cd.subjectId;
-          if (!resolvedStandardId && cd.standardId != null) resolvedStandardId = cd.standardId;
-          if (!resolvedBoardId && cd.boardId != null) resolvedBoardId = cd.boardId;
+      if (resolvedChapterIds.size > 0) {
+        const chapDocs = await Promise.all(
+          Array.from(resolvedChapterIds).map((id) => firestore.collection("chapters").doc(String(id)).get().catch(() => null)),
+        );
+        for (const chapDoc of chapDocs) {
+          if (chapDoc?.exists) {
+            const cd = chapDoc.data() || {};
+            if (cd.subjectId != null && !subjectId) resolvedSubjectIds.add(String(cd.subjectId));
+            if (Array.isArray(cd.linkedSubjectIds) && !subjectId) {
+              cd.linkedSubjectIds.forEach((lid: unknown) => resolvedSubjectIds.add(String(lid)));
+            }
+            if (cd.standardId != null && !standardId) resolvedStandardIds.add(String(cd.standardId));
+            if (cd.boardId != null && !boardId) resolvedBoardIds.add(String(cd.boardId));
+          }
         }
       }
-      if (resolvedSubjectId && (!resolvedStandardId || !resolvedBoardId)) {
-        const subDoc = await firestore.collection("subjects").doc(String(resolvedSubjectId)).get().catch(() => null);
-        if (subDoc?.exists) {
-          const sd = subDoc.data() || {};
-          if (!resolvedStandardId && sd.standardId != null) resolvedStandardId = sd.standardId;
-          if (!resolvedBoardId && sd.boardId != null) resolvedBoardId = sd.boardId;
+      if (resolvedSubjectIds.size > 0) {
+        const subDocs = await Promise.all(
+          Array.from(resolvedSubjectIds).map((id) => firestore.collection("subjects").doc(String(id)).get().catch(() => null)),
+        );
+        for (const subDoc of subDocs) {
+          if (subDoc?.exists) {
+            const sd = subDoc.data() || {};
+            if (sd.standardId != null && !standardId) resolvedStandardIds.add(String(sd.standardId));
+            if (Array.isArray(sd.linkedStandardIds) && !standardId) {
+              sd.linkedStandardIds.forEach((lid: unknown) => resolvedStandardIds.add(String(lid)));
+            }
+            if (sd.boardId != null && !boardId) resolvedBoardIds.add(String(sd.boardId));
+          }
         }
       }
     }
@@ -371,37 +416,23 @@ router.get("/student/questions", requireAuth, async (req, res) => {
       ? null
       : await verifyPlanBeforeAccess({
           caller,
-          boardIds: resolvedBoardId ? [resolvedBoardId] : [],
-          standardIds: resolvedStandardId ? [resolvedStandardId] : [],
-          subjectIds: resolvedSubjectId ? [resolvedSubjectId] : [],
-          chapterIds: resolvedChapterId ? [resolvedChapterId] : [],
+          boardIds: Array.from(resolvedBoardIds),
+          standardIds: Array.from(resolvedStandardIds),
+          subjectIds: Array.from(resolvedSubjectIds),
+          chapterIds: Array.from(resolvedChapterIds),
           requestedCount: limitNum,
         });
     const effectiveLimit = planCheck ? Math.min(limitNum, planCheck.maxAllowed) : limitNum;
 
-    let query: FirebaseFirestore.Query = firestore.collection("questions");
+    let questions = await fetchQuestionsForHierarchyFilter({
+      reqBoardIds: boardId ? [String(boardId)] : [],
+      reqStandardIds: standardId ? [String(standardId)] : [],
+      reqSubjectIds: subjectId ? [String(subjectId)] : [],
+      reqChapterIds: chapterId ? [String(chapterId)] : [],
+      reqTopicIds: topicId ? [String(topicId)] : [],
+      topicChapterOwners: new Set<string>(),
+    });
 
-    if (topicId) {
-      query = query.where("topicId", "==", Number(topicId));
-    } else if (chapterId) {
-      query = query.where("chapterId", "==", Number(chapterId));
-    } else if (subjectId) {
-      query = query.where("subjectId", "==", Number(subjectId));
-    } else if (standardId) {
-      query = query.where("standardId", "==", Number(standardId));
-    } else if (boardId) {
-      query = query.where("boardId", "==", Number(boardId));
-    }
-
-    const snap = await query.get();
-    let questions = snapshotToArr(snap) as any[];
-
-    // In-memory filters for robust matching
-    if (boardId) questions = questions.filter((q) => String(q.boardId) === String(boardId));
-    if (standardId) questions = questions.filter((q) => String(q.standardId) === String(standardId));
-    if (subjectId) questions = questions.filter((q) => String(q.subjectId) === String(subjectId));
-    if (chapterId) questions = questions.filter((q) => String(q.chapterId) === String(chapterId));
-    if (topicId) questions = questions.filter((q) => String(q.topicId) === String(topicId));
     if (difficulty) questions = questions.filter((q) => q.difficulty === difficulty);
     if (questionType) questions = questions.filter((q) => q.questionType === questionType);
     if (search) {
@@ -482,7 +513,7 @@ router.get("/student/questions", requireAuth, async (req, res) => {
         planRef: planCheck.planRef,
         servedCount: enriched.length,
         action: "student_questions",
-        subjectId: resolvedSubjectId ?? subjectId ?? null,
+        subjectId: Array.from(resolvedSubjectIds)[0] ?? subjectId ?? null,
         chapterId: chapterId ?? null,
         topicId: topicId ?? null,
       });
@@ -622,19 +653,15 @@ router.get("/student/curriculum-tree", async (req, res) => {
   try {
     const { boardId, standardId } = req.query as Record<string, string>;
 
-    let subjectsQuery: FirebaseFirestore.Query = firestore.collection("subjects");
-    if (standardId) {
-      subjectsQuery = subjectsQuery.where("standardId", "in", [Number(standardId), String(standardId)]);
-    }
-
-    const [subjectsSnap, chaptersSnap, topicsSnap, questionsSnap] = await Promise.all([
-      subjectsQuery.get(),
+    const [subjects, chaptersSnap, topicsSnap, questionsSnap] = await Promise.all([
+      standardId
+        ? querySubjectsForStandards([standardId])
+        : firestore.collection("subjects").get().then((s) => snapshotToArr(s) as any[]),
       firestore.collection("chapters").get(),
       firestore.collection("topics").get(),
       firestore.collection("questions").get(),
     ]);
 
-    const subjects = snapshotToArr(subjectsSnap) as any[];
     const allChapters = snapshotToArr(chaptersSnap) as any[];
     const allTopics = snapshotToArr(topicsSnap) as any[];
     const allQuestions = snapshotToArr(questionsSnap) as any[];
@@ -654,7 +681,7 @@ router.get("/student/curriculum-tree", async (req, res) => {
 
     const curriculum = subjects.map((sub) => {
       const subChapters = allChapters
-        .filter((c) => String(c.subjectId) === String(sub.id))
+        .filter((c) => String(c.subjectId) === String(sub.id) || idListContains(c.linkedSubjectIds, sub.id))
         .sort((a, b) => (a.orderIndex || 0) - (b.orderIndex || 0))
         .map((chap) => {
           const chapTopics = allTopics.filter((t) => String(t.chapterId) === String(chap.id));
@@ -667,11 +694,19 @@ router.get("/student/curriculum-tree", async (req, res) => {
           };
         });
 
+      const linkedExtraQ = subChapters.reduce((acc, ch) => {
+        const origChap = allChapters.find((c) => String(c.id) === String(ch.id));
+        if (origChap && String(origChap.subjectId) !== String(sub.id)) {
+          return acc + ch.questionCount;
+        }
+        return acc;
+      }, 0);
+
       return {
         id: sub.id,
         name: sub.name,
         code: sub.code || null,
-        totalQuestions: countBySubject[String(sub.id)] || 0,
+        totalQuestions: (countBySubject[String(sub.id)] || 0) + linkedExtraQ,
         chaptersCount: subChapters.length,
         chapters: subChapters,
       };
@@ -849,16 +884,34 @@ function filterEligibleQuestions(
   allQuestions: any[],
   subjectIds: string[],
   topicIds: string[],
-  standardId?: string | number | null
+  standardId?: string | number | null,
+  chapters: any[] = [],
+  subjects: any[] = [],
 ): any[] {
   const subSet = new Set(subjectIds.map(String));
   const topSet = new Set(topicIds.map(String));
+  const allowedChapterIds = new Set<string>();
+  if (subSet.size > 0) {
+    for (const c of chapters) {
+      if (subSet.has(String(c.subjectId)) || (Array.isArray(c.linkedSubjectIds) && c.linkedSubjectIds.some((id: unknown) => subSet.has(String(id))))) {
+        allowedChapterIds.add(String(c.id));
+      }
+    }
+  }
+  const hasLinkedSubjectInScope = subSet.size > 0 && subjects.some(
+    (s) => subSet.has(String(s.id)) && standardId && String(s.standardId) !== String(standardId) && idListContains(s.linkedStandardIds, standardId),
+  );
 
   return allQuestions.filter((q) => {
     if (q.isActive === false) return false;
-    if (subSet.size > 0 && !subSet.has(String(q.subjectId))) return false;
+    if (subSet.size > 0) {
+      const matchesSub = subSet.has(String(q.subjectId)) || allowedChapterIds.has(String(q.chapterId));
+      if (!matchesSub) return false;
+    }
     if (topSet.size > 0 && !topSet.has(String(q.topicId))) return false;
-    if (standardId && q.standardId && String(q.standardId) !== String(standardId)) return false;
+    if (standardId && subSet.size === 0 && !hasLinkedSubjectInScope && q.standardId && String(q.standardId) !== String(standardId)) {
+      return false;
+    }
     const opts = parseOptionsList(q.options);
     return opts.length >= 2;
   });
@@ -882,7 +935,9 @@ router.get("/student/home-curriculum", async (req, res) => {
     const questions = snapshotToArr(questionsSnap).filter((q: any) => q.isActive !== false) as any[];
 
     if (standardId) {
-      subjects = subjects.filter((s) => String(s.standardId) === String(standardId));
+      subjects = subjects.filter(
+        (s) => String(s.standardId) === String(standardId) || idListContains(s.linkedStandardIds, standardId),
+      );
     } else if (boardId) {
       subjects = subjects.filter((s) => !s.boardId || String(s.boardId) === String(boardId));
     }
@@ -895,7 +950,7 @@ router.get("/student/home-curriculum", async (req, res) => {
     const subjectData = subjects.map((sub) => {
       const subIdStr = String(sub.id);
       const subChapters = chapters
-        .filter((c) => String(c.subjectId) === subIdStr)
+        .filter((c) => String(c.subjectId) === subIdStr || idListContains(c.linkedSubjectIds, subIdStr))
         .sort((a, b) => (a.orderIndex ?? 0) - (b.orderIndex ?? 0));
 
       const chapterMap = new Map<string, any>();
@@ -910,7 +965,9 @@ router.get("/student/home-curriculum", async (req, res) => {
           return (a.name ?? "").localeCompare(b.name ?? "");
         });
 
-      const subQuestions = playableQuestions.filter((q) => String(q.subjectId) === subIdStr);
+      const subQuestions = playableQuestions.filter(
+        (q) => String(q.subjectId) === subIdStr || chapterMap.has(String(q.chapterId)),
+      );
       const subDiff = emptyDiffCounts();
       const subLangSet = new Set<string>(["en"]);
       const topicQuestionMap = new Map<string, any[]>();
@@ -994,7 +1051,7 @@ router.post("/student/test-pool-summary", async (req, res) => {
     const subIdsStr = subjectIds.map(String);
     const topIdsStr = topicIds.map(String);
 
-    const eligible = filterEligibleQuestions(allQuestions, subIdsStr, topIdsStr, standardId);
+    const eligible = filterEligibleQuestions(allQuestions, subIdsStr, topIdsStr, standardId, chapters, subjects);
 
     const totalByDiff = emptyDiffCounts();
     const langCounts: Record<string, number> = { en: eligible.length };
@@ -1031,7 +1088,14 @@ router.post("/student/test-pool-summary", async (req, res) => {
 
     const subjectBreakdown = subIdsStr.map((subIdStr) => {
       const subDoc = subjects.find((s) => String(s.id) === subIdStr);
-      const subQuestions = eligible.filter((q) => String(q.subjectId) === subIdStr);
+      const linkedChapIds = new Set(
+        chapters
+          .filter((c) => String(c.subjectId) === subIdStr || idListContains(c.linkedSubjectIds, subIdStr))
+          .map((c) => String(c.id)),
+      );
+      const subQuestions = eligible.filter(
+        (q) => String(q.subjectId) === subIdStr || linkedChapIds.has(String(q.chapterId)),
+      );
       const subDiff = emptyDiffCounts();
       const byTopicMap = new Map<string, any[]>();
 
@@ -1051,7 +1115,7 @@ router.post("/student/test-pool-summary", async (req, res) => {
           const chap = t ? chapterMap.get(String(t.chapterId)) : null;
           if (
             (t && String(t.subjectId) === subIdStr) ||
-            (chap && String(chap.subjectId) === subIdStr) ||
+            (chap && (String(chap.subjectId) === subIdStr || idListContains(chap.linkedSubjectIds, subIdStr))) ||
             byTopicMap.has(tid)
           ) {
             relevantTopicIds.add(tid);
@@ -1060,7 +1124,10 @@ router.post("/student/test-pool-summary", async (req, res) => {
       } else {
         topics.forEach((t) => {
           const chap = chapterMap.get(String(t.chapterId));
-          if (String(t.subjectId) === subIdStr || (chap && String(chap.subjectId) === subIdStr)) {
+          if (
+            String(t.subjectId) === subIdStr ||
+            (chap && (String(chap.subjectId) === subIdStr || idListContains(chap.linkedSubjectIds, subIdStr)))
+          ) {
             relevantTopicIds.add(String(t.id));
           }
         });
@@ -1167,7 +1234,9 @@ router.post("/student/generate-live-test", requireAuth, async (req, res) => {
         allQuestions,
         subjectIds.map(String),
         topicIds.map(String),
-        standardId
+        standardId,
+        chapters,
+        subjects,
       )
     );
 
@@ -1204,7 +1273,14 @@ router.post("/student/generate-live-test", requireAuth, async (req, res) => {
     } else if (manualConfig?.subjects?.length) {
       for (const subCfg of manualConfig.subjects) {
         const subIdStr = String(subCfg.subjectId);
-        const subPool = eligible.filter((q) => String(q.subjectId) === subIdStr);
+        const linkedChapIds = new Set(
+          chapters
+            .filter((c) => String(c.subjectId) === subIdStr || idListContains(c.linkedSubjectIds, subIdStr))
+            .map((c) => String(c.id)),
+        );
+        const subPool = eligible.filter(
+          (q) => String(q.subjectId) === subIdStr || linkedChapIds.has(String(q.chapterId)),
+        );
         const targetSubTotal = Math.max(0, Number(subCfg.totalCount || 0));
 
         const pickedInSubjectByDiff = emptyDiffCounts();

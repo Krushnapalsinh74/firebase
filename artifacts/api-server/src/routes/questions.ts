@@ -12,6 +12,7 @@ import {
   loadUserSeenTopicRanges,
   markQuestionsSeenByTopic,
 } from "../lib/questionSeen.js";
+import { fetchQuestionsForHierarchyFilter } from "../lib/hierarchyLinks.js";
 
 const router = Router();
 
@@ -178,7 +179,7 @@ router.get("/questions", requireAuth, async (req, res) => {
 
     let planCheck: Awaited<ReturnType<typeof verifyPlanBeforeAccess>> | null = null;
     if (!isPrivileged) {
-      if (resolvedChapterIds.size > 0 && (resolvedSubjectIds.size === 0 || resolvedStandardIds.size === 0 || resolvedBoardIds.size === 0)) {
+      if (resolvedChapterIds.size > 0) {
         const chapDocs = await Promise.all(
           Array.from(resolvedChapterIds).map((id) => firestore.collection("chapters").doc(String(id)).get().catch(() => null)),
         );
@@ -186,20 +187,43 @@ router.get("/questions", requireAuth, async (req, res) => {
           if (chapDoc?.exists) {
             const cd = chapDoc.data() || {};
             if (cd.subjectId != null && reqSubjectIds.length === 0) resolvedSubjectIds.add(String(cd.subjectId));
+            if (Array.isArray(cd.linkedSubjectIds) && reqSubjectIds.length === 0) {
+              cd.linkedSubjectIds.forEach((lid: unknown) => resolvedSubjectIds.add(String(lid)));
+            }
             if (cd.standardId != null && reqStandardIds.length === 0) resolvedStandardIds.add(String(cd.standardId));
             if (cd.boardId != null && reqBoardIds.length === 0) resolvedBoardIds.add(String(cd.boardId));
           }
         }
       }
-      if (resolvedSubjectIds.size > 0 && (resolvedStandardIds.size === 0 || resolvedBoardIds.size === 0)) {
+      if (resolvedSubjectIds.size > 0) {
         const subDocs = await Promise.all(
           Array.from(resolvedSubjectIds).map((id) => firestore.collection("subjects").doc(String(id)).get().catch(() => null)),
         );
+        const linkedStdIdsToCheck: string[] = [];
         for (const subDoc of subDocs) {
           if (subDoc?.exists) {
             const sd = subDoc.data() || {};
             if (sd.standardId != null && reqStandardIds.length === 0) resolvedStandardIds.add(String(sd.standardId));
+            if (Array.isArray(sd.linkedStandardIds) && reqStandardIds.length === 0) {
+              sd.linkedStandardIds.forEach((lid: unknown) => {
+                const s = String(lid);
+                resolvedStandardIds.add(s);
+                linkedStdIdsToCheck.push(s);
+              });
+            }
             if (sd.boardId != null && reqBoardIds.length === 0) resolvedBoardIds.add(String(sd.boardId));
+          }
+        }
+        if (linkedStdIdsToCheck.length > 0 && reqBoardIds.length === 0) {
+          const linkedStdDocs = await Promise.all(
+            Array.from(new Set(linkedStdIdsToCheck)).map((id) =>
+              firestore.collection("standards").doc(String(id)).get().catch(() => null),
+            ),
+          );
+          for (const stDoc of linkedStdDocs) {
+            if (stDoc?.exists && stDoc.data()?.boardId != null) {
+              resolvedBoardIds.add(String(stDoc.data()!.boardId));
+            }
           }
         }
       }
@@ -216,49 +240,14 @@ router.get("/questions", requireAuth, async (req, res) => {
 
     const effectiveLimit = planCheck ? Math.min(limitNum, planCheck.maxAllowed) : limitNum;
 
-    // Query Firestore collection without composite index orderBy to prevent 500 errors
-    let query: FirebaseFirestore.Query = firestore.collection("questions");
-    const topicVals = toFirestoreValues(reqTopicIds);
-    const chapterVals = toFirestoreValues(reqChapterIds);
-    const subjectVals = toFirestoreValues(reqSubjectIds);
-    const boardVals = toFirestoreValues(reqBoardIds);
-    const canQueryByTopic = reqTopicIds.length > 0 && topicVals.length <= 30 && topicChapterOwners.size >= reqChapterIds.length;
-    if (canQueryByTopic) {
-      query = topicVals.length === 1
-        ? query.where("topicId", "==", topicVals[0])
-        : query.where("topicId", "in", topicVals);
-    } else if (reqChapterIds.length > 0 && chapterVals.length <= 30) {
-      query = chapterVals.length === 1
-        ? query.where("chapterId", "==", chapterVals[0])
-        : query.where("chapterId", "in", chapterVals);
-    } else if (reqSubjectIds.length > 0 && subjectVals.length <= 30) {
-      query = subjectVals.length === 1
-        ? query.where("subjectId", "==", subjectVals[0])
-        : query.where("subjectId", "in", subjectVals);
-    } else if (reqBoardIds.length > 0 && boardVals.length <= 30) {
-      query = boardVals.length === 1
-        ? query.where("boardId", "==", boardVals[0])
-        : query.where("boardId", "in", boardVals);
-    }
-
-    const snap = await query.get();
-    let questions = snapshotToArr(snap) as any[];
-
-    // JS-side filters for robust matching (supports string/number IDs & comma-separated multi-IDs)
-    if (reqBoardIds.length > 0)    questions = questions.filter((q) => reqBoardIds.includes(String(q.boardId)));
-    if (reqStandardIds.length > 0) questions = questions.filter((q) => reqStandardIds.includes(String(q.standardId)));
-    if (reqSubjectIds.length > 0)  questions = questions.filter((q) => reqSubjectIds.includes(String(q.subjectId)));
-    if (reqChapterIds.length > 0)  questions = questions.filter((q) => reqChapterIds.includes(String(q.chapterId)));
-    if (reqTopicIds.length > 0) {
-      questions = questions.filter((q) => {
-        const qCid = String(q.chapterId ?? "");
-        const qTid = String(q.topicId ?? "");
-        if (reqChapterIds.length > 0 && topicChapterOwners.size > 0 && !topicChapterOwners.has(qCid)) {
-          return true;
-        }
-        return reqTopicIds.includes(qTid);
-      });
-    }
+    let questions = await fetchQuestionsForHierarchyFilter({
+      reqBoardIds,
+      reqStandardIds,
+      reqSubjectIds,
+      reqChapterIds,
+      reqTopicIds,
+      topicChapterOwners,
+    });
     if (difficulty) {
       const allowedDiffs = difficulty.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean);
       if (allowedDiffs.length > 0) {
@@ -506,7 +495,7 @@ async function resolveHierarchyAndQueryQuestions(params: {
   }
 
   if (!params.isPrivileged) {
-    if (resolvedChapterIds.size > 0 && (resolvedSubjectIds.size === 0 || resolvedStandardIds.size === 0 || resolvedBoardIds.size === 0)) {
+    if (resolvedChapterIds.size > 0) {
       const chapDocs = await Promise.all(
         Array.from(resolvedChapterIds).map((id) => firestore.collection("chapters").doc(String(id)).get().catch(() => null)),
       );
@@ -514,67 +503,56 @@ async function resolveHierarchyAndQueryQuestions(params: {
         if (chapDoc?.exists) {
           const cd = chapDoc.data() || {};
           if (cd.subjectId != null && reqSubjectIds.length === 0) resolvedSubjectIds.add(String(cd.subjectId));
+          if (Array.isArray(cd.linkedSubjectIds)) {
+            cd.linkedSubjectIds.forEach((lid: unknown) => resolvedSubjectIds.add(String(lid)));
+          }
           if (cd.standardId != null && reqStandardIds.length === 0) resolvedStandardIds.add(String(cd.standardId));
           if (cd.boardId != null && reqBoardIds.length === 0) resolvedBoardIds.add(String(cd.boardId));
         }
       }
     }
-    if (resolvedSubjectIds.size > 0 && (resolvedStandardIds.size === 0 || resolvedBoardIds.size === 0)) {
+    if (resolvedSubjectIds.size > 0) {
       const subDocs = await Promise.all(
         Array.from(resolvedSubjectIds).map((id) => firestore.collection("subjects").doc(String(id)).get().catch(() => null)),
       );
+      const linkedStdIdsToCheck: string[] = [];
       for (const subDoc of subDocs) {
         if (subDoc?.exists) {
           const sd = subDoc.data() || {};
           if (sd.standardId != null && reqStandardIds.length === 0) resolvedStandardIds.add(String(sd.standardId));
+          if (Array.isArray(sd.linkedStandardIds)) {
+            sd.linkedStandardIds.forEach((lid: unknown) => {
+              const s = String(lid);
+              resolvedStandardIds.add(s);
+              linkedStdIdsToCheck.push(s);
+            });
+          }
           if (sd.boardId != null && reqBoardIds.length === 0) resolvedBoardIds.add(String(sd.boardId));
+        }
+      }
+      if (linkedStdIdsToCheck.length > 0 && reqBoardIds.length === 0) {
+        const linkedStdDocs = await Promise.all(
+          Array.from(new Set(linkedStdIdsToCheck)).map((id) =>
+            firestore.collection("standards").doc(String(id)).get().catch(() => null),
+          ),
+        );
+        for (const stDoc of linkedStdDocs) {
+          if (stDoc?.exists && stDoc.data()?.boardId != null) {
+            resolvedBoardIds.add(String(stDoc.data()!.boardId));
+          }
         }
       }
     }
   }
 
-  let query: FirebaseFirestore.Query = firestore.collection("questions");
-  const topicVals = toFirestoreInValues(reqTopicIds);
-  const chapterVals = toFirestoreInValues(reqChapterIds);
-  const subjectVals = toFirestoreInValues(reqSubjectIds);
-  const boardVals = toFirestoreInValues(reqBoardIds);
-  const canQueryByTopic = reqTopicIds.length > 0 && topicVals.length <= 30 && topicChapterOwners.size >= reqChapterIds.length;
-
-  if (canQueryByTopic) {
-    query = topicVals.length === 1
-      ? query.where("topicId", "==", topicVals[0])
-      : query.where("topicId", "in", topicVals);
-  } else if (reqChapterIds.length > 0 && chapterVals.length <= 30) {
-    query = chapterVals.length === 1
-      ? query.where("chapterId", "==", chapterVals[0])
-      : query.where("chapterId", "in", chapterVals);
-  } else if (reqSubjectIds.length > 0 && subjectVals.length <= 30) {
-    query = subjectVals.length === 1
-      ? query.where("subjectId", "==", subjectVals[0])
-      : query.where("subjectId", "in", subjectVals);
-  } else if (reqBoardIds.length > 0 && boardVals.length <= 30) {
-    query = boardVals.length === 1
-      ? query.where("boardId", "==", boardVals[0])
-      : query.where("boardId", "in", boardVals);
-  }
-
-  const snap = await query.get();
-  let questions = snapshotToArr(snap) as any[];
-
-  if (reqBoardIds.length > 0)    questions = questions.filter((q) => reqBoardIds.includes(String(q.boardId)));
-  if (reqStandardIds.length > 0) questions = questions.filter((q) => reqStandardIds.includes(String(q.standardId)));
-  if (reqSubjectIds.length > 0)  questions = questions.filter((q) => reqSubjectIds.includes(String(q.subjectId)));
-  if (reqChapterIds.length > 0)  questions = questions.filter((q) => reqChapterIds.includes(String(q.chapterId)));
-  if (reqTopicIds.length > 0) {
-    questions = questions.filter((q) => {
-      const qCid = String(q.chapterId ?? "");
-      const qTid = String(q.topicId ?? "");
-      if (reqChapterIds.length > 0 && topicChapterOwners.size > 0 && !topicChapterOwners.has(qCid)) {
-        return true;
-      }
-      return reqTopicIds.includes(qTid);
-    });
-  }
+  let questions = await fetchQuestionsForHierarchyFilter({
+    reqBoardIds,
+    reqStandardIds,
+    reqSubjectIds,
+    reqChapterIds,
+    reqTopicIds,
+    topicChapterOwners,
+  });
   if (params.difficulty) {
     const allowedDiffs = params.difficulty.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean);
     if (allowedDiffs.length > 0) {

@@ -1,6 +1,13 @@
 import { Router } from "express";
+import { FieldValue } from "@google-cloud/firestore";
 import { firestore, nextId, docToObj, snapshotToArr, nowTs } from "@workspace/db";
 import { requireAuth } from "../lib/auth.js";
+import {
+  idListContains,
+  parseIdToken,
+  queryChaptersForSubjects,
+  querySubjectsForStandards,
+} from "../lib/hierarchyLinks.js";
 
 const router = Router();
 
@@ -10,13 +17,16 @@ router.get("/subjects", requireAuth, async (req, res) => {
     const pageNum = Math.max(1, parseInt(page) || 1);
     const limitNum = Math.min(1000, Math.max(1, parseInt(limit) || 500));
 
-    let query: FirebaseFirestore.Query = firestore.collection("subjects");
-    if (standardId) { const n = parseInt(standardId); query = query.where("standardId", "==", isNaN(n) ? standardId : n); }
-    let subjects = snapshotToArr(await query.get()) as any[];
+    let subjects: any[];
+    if (standardId) {
+      subjects = await querySubjectsForStandards([standardId]);
+    } else {
+      subjects = snapshotToArr(await firestore.collection("subjects").get()) as any[];
+    }
     subjects.sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""));
     if (search) {
       const q = search.toLowerCase();
-      subjects = subjects.filter((s) => s.name.toLowerCase().includes(q));
+      subjects = subjects.filter((s) => String(s.name ?? "").toLowerCase().includes(q));
     }
 
     const total = subjects.length;
@@ -24,22 +34,47 @@ router.get("/subjects", requireAuth, async (req, res) => {
 
     const withCounts = await Promise.all(
       page_subjects.map(async (s) => {
-        const [standardDoc, chapCnt, qCnt] = await Promise.all([
-          s.standardId ? firestore.collection("standards").doc(String(s.standardId)).get() : Promise.resolve(null),
-          firestore.collection("chapters").where("subjectId", "==", s.id).get().then((r) => r.size),
+        const displayStdId = standardId || s.standardId;
+        const [displayStdDoc, primaryStdDoc, chaptersForSub, primaryQCnt] = await Promise.all([
+          displayStdId ? firestore.collection("standards").doc(String(displayStdId)).get() : Promise.resolve(null),
+          standardId && String(s.standardId) !== String(standardId) && s.standardId
+            ? firestore.collection("standards").doc(String(s.standardId)).get()
+            : Promise.resolve(null),
+          queryChaptersForSubjects([s.id]),
           firestore.collection("questions").where("subjectId", "==", s.id).get().then((r) => r.size),
         ]);
-        const standard = standardDoc?.exists ? standardDoc.data() : null;
-        const board = standard?.boardId
-          ? (await firestore.collection("boards").doc(String(standard.boardId)).get()).data()
+        const linkedChaptersOnly = chaptersForSub.filter((c) => String(c.subjectId) !== String(s.id));
+        let extraQCnt = 0;
+        if (linkedChaptersOnly.length > 0) {
+          const counts = await Promise.all(
+            linkedChaptersOnly.map((c) =>
+              firestore.collection("questions").where("chapterId", "==", c.id).get().then((r) => r.size),
+            ),
+          );
+          extraQCnt = counts.reduce((sum, n) => sum + n, 0);
+        }
+        const displayStd = displayStdDoc?.exists ? displayStdDoc.data() : null;
+        const displayBoard = displayStd?.boardId
+          ? (await firestore.collection("boards").doc(String(displayStd.boardId)).get()).data()
           : null;
+        const primaryStd = primaryStdDoc?.exists ? primaryStdDoc.data() : displayStd;
+        const primaryBoard =
+          primaryStd && primaryStd.boardId && String(primaryStd.boardId) !== String(displayStd?.boardId ?? "")
+            ? (await firestore.collection("boards").doc(String(primaryStd.boardId)).get()).data()
+            : displayBoard;
+        const isLinked = Boolean(standardId && String(s.standardId) !== String(standardId));
         return {
           ...s,
-          standardName: standard?.name ?? null,
-          boardId: standard?.boardId ?? null,
-          boardName: board?.name ?? null,
-          chaptersCount: chapCnt,
-          questionsCount: qCnt,
+          isLinked,
+          linkedStandardIds: Array.isArray(s.linkedStandardIds) ? s.linkedStandardIds : [],
+          standardName: displayStd?.name ?? null,
+          boardId: displayStd?.boardId ?? null,
+          boardName: displayBoard?.name ?? null,
+          primaryStandardId: s.standardId ?? null,
+          primaryStandardName: primaryStd?.name ?? null,
+          primaryBoardName: primaryBoard?.name ?? null,
+          chaptersCount: chaptersForSub.length,
+          questionsCount: primaryQCnt + extraQCnt,
         };
       })
     );
@@ -91,6 +126,81 @@ router.delete("/subjects/:id", requireAuth, async (req, res) => {
     res.status(204).send();
   } catch (err) {
     req.log.error({ err }, "Delete subject error");
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// Link existing subject(s) into another standard without duplicating data
+router.post("/subjects/link", requireAuth, async (req, res) => {
+  try {
+    const { subjectIds, targetStandardId } = req.body as {
+      subjectIds: Array<string | number>;
+      targetStandardId: string | number;
+    };
+    if (!targetStandardId || !Array.isArray(subjectIds) || subjectIds.length === 0) {
+      res.status(400).json({ error: "targetStandardId and subjectIds array are required" });
+      return;
+    }
+
+    const stdDoc = await firestore.collection("standards").doc(String(targetStandardId)).get();
+    if (!stdDoc.exists) {
+      res.status(404).json({ error: "Target standard not found" });
+      return;
+    }
+    const resolvedTargetStdId = parseIdToken(stdDoc.data()?.id ?? targetStandardId);
+    const now = nowTs();
+    let linkedCount = 0;
+
+    for (const rawSubId of subjectIds) {
+      const ref = firestore.collection("subjects").doc(String(rawSubId));
+      const snap = await ref.get();
+      if (!snap.exists) continue;
+      const sData = snap.data() as any;
+      if (String(sData.standardId) === String(resolvedTargetStdId)) continue;
+      if (idListContains(sData.linkedStandardIds, resolvedTargetStdId)) continue;
+      await ref.update({
+        linkedStandardIds: FieldValue.arrayUnion(resolvedTargetStdId),
+        updatedAt: now,
+      });
+      linkedCount++;
+    }
+
+    res.json({ success: true, linkedCount, targetStandardId: resolvedTargetStdId });
+  } catch (err) {
+    req.log.error({ err }, "Link subjects error");
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// Unlink a shared subject from a target standard (preserves original subject & content)
+router.post("/subjects/unlink", requireAuth, async (req, res) => {
+  try {
+    const { subjectId, standardId } = req.body as {
+      subjectId: string | number;
+      standardId: string | number;
+    };
+    if (!subjectId || !standardId) {
+      res.status(400).json({ error: "subjectId and standardId are required" });
+      return;
+    }
+    const ref = firestore.collection("subjects").doc(String(subjectId));
+    const snap = await ref.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: "Subject not found" });
+      return;
+    }
+    const sData = snap.data() as any;
+    if (String(sData.standardId) === String(standardId)) {
+      res.status(400).json({ error: "Cannot unlink primary standard; delete the subject instead." });
+      return;
+    }
+    const nextLinked = (Array.isArray(sData.linkedStandardIds) ? sData.linkedStandardIds : []).filter(
+      (id: unknown) => String(id) !== String(standardId),
+    );
+    await ref.update({ linkedStandardIds: nextLinked, updatedAt: nowTs() });
+    res.json({ success: true });
+  } catch (err) {
+    req.log.error({ err }, "Unlink subject error");
     res.status(500).json({ error: "Internal server error" });
   }
 });

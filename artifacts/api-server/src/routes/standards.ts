@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { firestore, nextId, docToObj, snapshotToArr, nowTs } from "@workspace/db";
 import { requireAuth } from "../lib/auth.js";
+import { querySubjectsForStandards } from "../lib/hierarchyLinks.js";
 
 async function logActivity(action: string, description: string) {
   try {
@@ -41,7 +42,8 @@ router.get("/standards", requireAuth, async (req, res) => {
       page_standards.map(async (s) => {
         const boardDoc = s.boardId ? await firestore.collection("boards").doc(String(s.boardId)).get() : null;
         const boardName = boardDoc?.exists ? boardDoc.data()?.name ?? null : null;
-        const cnt = (await firestore.collection("subjects").where("standardId", "==", s.id).get()).size;
+        const linkedSubjects = await querySubjectsForStandards([s.id]);
+        const cnt = linkedSubjects.length;
         return { ...s, boardName, subjectsCount: cnt };
       })
     );

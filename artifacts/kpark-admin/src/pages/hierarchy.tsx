@@ -33,7 +33,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { Plus, Trash2, Loader2, Sparkles, CheckCircle2, ChevronRight } from 'lucide-react';
+import { Plus, Trash2, Loader2, Sparkles, CheckCircle2, ChevronRight, Link2, Unlink } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useToast } from '@/hooks/use-toast';
@@ -417,7 +417,34 @@ function SubjectsTab({ standardId, onSelectSubject }: { standardId?: string | nu
   const createSubject = useCreateSubject();
   const deleteSubject = useDeleteSubject();
   const queryClient = useQueryClient();
+  const token = useAuthStore((s) => s.token);
   const { toast } = useToast();
+
+  const unlinkMutation = useMutation({
+    mutationFn: async ({ subjectId, stdId }: { subjectId: number | string; stdId: number | string }) => {
+      const res = await fetch('/api/subjects/unlink', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ subjectId, standardId: stdId }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: 'Failed to unlink subject' }));
+        throw new Error(err.error || 'Failed to unlink subject');
+      }
+      return res.json();
+    },
+    onSuccess: () => {
+      toast({ title: 'Subject unlinked from this standard' });
+      queryClient.invalidateQueries({ queryKey: getListSubjectsQueryKey() });
+      queryClient.invalidateQueries({ queryKey: getListStandardsQueryKey() });
+    },
+    onError: (err: Error) => {
+      toast({ variant: 'destructive', title: 'Failed to unlink subject', description: err.message });
+    },
+  });
 
   const handleDelete = (id: number) => {
     deleteSubject.mutate({ id }, {
@@ -432,6 +459,7 @@ function SubjectsTab({ standardId, onSelectSubject }: { standardId?: string | nu
   };
 
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [linkDialogOpen, setLinkDialogOpen] = useState(false);
   const [name, setName] = useState('');
   const [code, setCode] = useState('');
   const [selectedStandard, setSelectedStandard] = useState<string>(standardId ? String(standardId) : '');
@@ -465,14 +493,19 @@ function SubjectsTab({ standardId, onSelectSubject }: { standardId?: string | nu
   return (
     <>
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
+        <CardHeader className="flex flex-row items-center justify-between gap-2 flex-wrap">
           <div>
             <CardTitle>Subjects</CardTitle>
-            <CardDescription>Academic subjects. Click to see its chapters.</CardDescription>
+            <CardDescription>Academic subjects. Click to see its chapters, or link existing subjects from another board/standard.</CardDescription>
           </div>
-          <Button size="sm" onClick={openDialog}>
-            <Plus className="mr-2 h-4 w-4" /> Add Subject
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="outline" onClick={() => setLinkDialogOpen(true)}>
+              <Link2 className="mr-2 h-4 w-4" /> Import / Link Subject
+            </Button>
+            <Button size="sm" onClick={openDialog}>
+              <Plus className="mr-2 h-4 w-4" /> Add Subject
+            </Button>
+          </div>
         </CardHeader>
         <CardContent>
           {isLoading ? <Skeleton className="h-64 w-full" /> : (
@@ -486,12 +519,47 @@ function SubjectsTab({ standardId, onSelectSubject }: { standardId?: string | nu
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {data?.data.map((item) => (
+                {data?.data.map((item) => {
+                  const ext = item as any;
+                  const isLinked = Boolean(ext.isLinked);
+                  return (
                   <TableRow key={item.id} className="cursor-pointer hover:bg-muted/50" onClick={() => onSelectSubject(item.id)}>
                     <TableCell className="font-mono text-xs">{item.code}</TableCell>
-                    <TableCell className="font-medium flex items-center gap-2">{item.name} <ChevronRight className="h-4 w-4 text-muted-foreground" /></TableCell>
+                    <TableCell className="font-medium flex items-center gap-2 flex-wrap">
+                      <span>{item.name}</span>
+                      {isLinked && (
+                        <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-200 text-[10px] font-semibold">
+                          <Link2 className="mr-1 h-3 w-3" />
+                          Shared from {ext.primaryBoardName ? `${ext.primaryBoardName} · ` : ''}{ext.primaryStandardName || 'another class'}
+                        </Badge>
+                      )}
+                      <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                    </TableCell>
                     <TableCell className="text-muted-foreground">{item.standardName}</TableCell>
                     <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
+                      {isLinked && standardId ? (
+                        <AlertDialog>
+                          <AlertDialogTrigger asChild>
+                            <Button variant="ghost" size="sm" className="text-amber-700 hover:text-amber-800 hover:bg-amber-50">
+                              <Unlink className="mr-1 h-3.5 w-3.5" /> Unlink
+                            </Button>
+                          </AlertDialogTrigger>
+                          <AlertDialogContent>
+                            <AlertDialogHeader>
+                              <AlertDialogTitle>Unlink shared subject?</AlertDialogTitle>
+                              <AlertDialogDescription>
+                                This removes <strong>{item.name}</strong> from this standard only. The original subject, chapters, topics, and questions remain untouched.
+                              </AlertDialogDescription>
+                            </AlertDialogHeader>
+                            <AlertDialogFooter>
+                              <AlertDialogCancel>Cancel</AlertDialogCancel>
+                              <AlertDialogAction onClick={() => unlinkMutation.mutate({ subjectId: item.id, stdId: standardId })}>
+                                Unlink
+                              </AlertDialogAction>
+                            </AlertDialogFooter>
+                          </AlertDialogContent>
+                        </AlertDialog>
+                      ) : (
                       <AlertDialog>
                         <AlertDialogTrigger asChild>
                           <Button variant="ghost" size="icon" className="text-destructive"><Trash2 className="h-4 w-4" /></Button>
@@ -507,12 +575,14 @@ function SubjectsTab({ standardId, onSelectSubject }: { standardId?: string | nu
                           </AlertDialogFooter>
                         </AlertDialogContent>
                       </AlertDialog>
+                      )}
                     </TableCell>
                   </TableRow>
-                ))}
+                  );
+                })}
                 {(!data?.data || data.data.length === 0) && (
                   <TableRow>
-                    <TableCell colSpan={4} className="h-24 text-center text-muted-foreground">{standardId ? 'No subjects found.' : 'Select a standard first, or add a subject for any standard.'}</TableCell>
+                    <TableCell colSpan={4} className="h-24 text-center text-muted-foreground">{standardId ? 'No subjects found. Add one or import/link from another board.' : 'Select a standard first, or add/link a subject for any standard.'}</TableCell>
                   </TableRow>
                 )}
               </TableBody>
@@ -520,6 +590,16 @@ function SubjectsTab({ standardId, onSelectSubject }: { standardId?: string | nu
           )}
         </CardContent>
       </Card>
+
+      <LinkSubjectsDialog
+        open={linkDialogOpen}
+        onClose={() => setLinkDialogOpen(false)}
+        initialTargetStandardId={standardId ? String(standardId) : undefined}
+        onLinked={() => {
+          queryClient.invalidateQueries({ queryKey: getListSubjectsQueryKey() });
+          queryClient.invalidateQueries({ queryKey: getListStandardsQueryKey() });
+        }}
+      />
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
         <DialogContent>
@@ -570,7 +650,34 @@ function ChaptersTab({ subjectId, onSelectChapter }: { subjectId?: string | numb
   const createChapter = useCreateChapter();
   const deleteChapter = useDeleteChapter();
   const queryClient = useQueryClient();
+  const token = useAuthStore((s) => s.token);
   const { toast } = useToast();
+
+  const unlinkChapterMutation = useMutation({
+    mutationFn: async ({ chapterId, subId }: { chapterId: number | string; subId: number | string }) => {
+      const res = await fetch('/api/chapters/unlink', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ chapterId, subjectId: subId }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: 'Failed to unlink chapter' }));
+        throw new Error(err.error || 'Failed to unlink chapter');
+      }
+      return res.json();
+    },
+    onSuccess: () => {
+      toast({ title: 'Chapter unlinked from this subject' });
+      queryClient.invalidateQueries({ queryKey: getListChaptersQueryKey() });
+      queryClient.invalidateQueries({ queryKey: getListSubjectsQueryKey() });
+    },
+    onError: (err: Error) => {
+      toast({ variant: 'destructive', title: 'Failed to unlink chapter', description: err.message });
+    },
+  });
 
   const handleDelete = (id: number) => {
     deleteChapter.mutate({ id }, {
@@ -587,6 +694,7 @@ function ChaptersTab({ subjectId, onSelectChapter }: { subjectId?: string | numb
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [aiDialogOpen, setAiDialogOpen] = useState(false);
+  const [linkDialogOpen, setLinkDialogOpen] = useState(false);
   const [name, setName] = useState('');
   const [orderIndex, setOrderIndex] = useState('1');
   const [selectedSubject, setSelectedSubject] = useState<string>(subjectId ? String(subjectId) : '');
@@ -637,7 +745,10 @@ function ChaptersTab({ subjectId, onSelectChapter }: { subjectId?: string | numb
             <CardTitle>Chapters</CardTitle>
             <CardDescription>Subject chapters. Click to see its topics.</CardDescription>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button size="sm" variant="outline" onClick={() => setLinkDialogOpen(true)}>
+              <Link2 className="mr-2 h-4 w-4" /> Import / Link Chapters
+            </Button>
             <Button
               size="sm"
               variant="outline"
@@ -664,20 +775,52 @@ function ChaptersTab({ subjectId, onSelectChapter }: { subjectId?: string | numb
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {data?.data.map((item) => (
+                {data?.data.map((item) => {
+                  const ext = item as any;
+                  const isLinked = Boolean(ext.isLinked);
+                  return (
                   <TableRow key={item.id} className="cursor-pointer hover:bg-muted/50" onClick={() => onSelectChapter(item.id)}>
                     <TableCell>{item.orderIndex}</TableCell>
-                    <TableCell className="font-medium flex items-center gap-2">
-                      {item.name}
+                    <TableCell className="font-medium flex items-center gap-2 flex-wrap">
+                      <span>{item.name}</span>
                       {item.syllabus && (
                         <Badge variant="outline" className="bg-blue-50 text-blue-700 border-blue-200 text-[10px] font-semibold py-0.5 px-2">
                           {item.syllabus}
+                        </Badge>
+                      )}
+                      {isLinked && (
+                        <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-200 text-[10px] font-semibold py-0.5 px-2">
+                          <Link2 className="mr-1 h-3 w-3" />
+                          Shared from {ext.primarySubjectName || 'another subject'}
                         </Badge>
                       )}
                       <ChevronRight className="h-4 w-4 text-muted-foreground" />
                     </TableCell>
                     <TableCell className="text-muted-foreground">{item.subjectName}</TableCell>
                     <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
+                      {isLinked && subjectId ? (
+                        <AlertDialog>
+                          <AlertDialogTrigger asChild>
+                            <Button variant="ghost" size="sm" className="text-amber-700 hover:text-amber-800 hover:bg-amber-50">
+                              <Unlink className="mr-1 h-3.5 w-3.5" /> Unlink
+                            </Button>
+                          </AlertDialogTrigger>
+                          <AlertDialogContent>
+                            <AlertDialogHeader>
+                              <AlertDialogTitle>Unlink shared chapter?</AlertDialogTitle>
+                              <AlertDialogDescription>
+                                This removes <strong>{item.name}</strong> from this subject only. The original chapter, topics, and questions remain untouched.
+                              </AlertDialogDescription>
+                            </AlertDialogHeader>
+                            <AlertDialogFooter>
+                              <AlertDialogCancel>Cancel</AlertDialogCancel>
+                              <AlertDialogAction onClick={() => unlinkChapterMutation.mutate({ chapterId: item.id, subId: subjectId })}>
+                                Unlink
+                              </AlertDialogAction>
+                            </AlertDialogFooter>
+                          </AlertDialogContent>
+                        </AlertDialog>
+                      ) : (
                       <AlertDialog>
                         <AlertDialogTrigger asChild>
                           <Button variant="ghost" size="icon" className="text-destructive"><Trash2 className="h-4 w-4" /></Button>
@@ -693,9 +836,11 @@ function ChaptersTab({ subjectId, onSelectChapter }: { subjectId?: string | numb
                           </AlertDialogFooter>
                         </AlertDialogContent>
                       </AlertDialog>
+                      )}
                     </TableCell>
                   </TableRow>
-                ))}
+                  );
+                })}
                 {(!data?.data || data.data.length === 0) && (
                   <TableRow>
                     <TableCell colSpan={4} className="h-24 text-center text-muted-foreground">
@@ -785,6 +930,16 @@ function ChaptersTab({ subjectId, onSelectChapter }: { subjectId?: string | numb
         onSaved={() => {
           queryClient.invalidateQueries({ queryKey: getListChaptersQueryKey() });
           queryClient.invalidateQueries({ queryKey: getListChapterSyllabusCategoriesQueryKey() });
+        }}
+      />
+
+      <LinkChaptersDialog
+        open={linkDialogOpen}
+        onClose={() => setLinkDialogOpen(false)}
+        initialTargetSubjectId={subjectId ? String(subjectId) : undefined}
+        onLinked={() => {
+          queryClient.invalidateQueries({ queryKey: getListChaptersQueryKey() });
+          queryClient.invalidateQueries({ queryKey: getListSubjectsQueryKey() });
         }}
       />
     </>
@@ -1672,6 +1827,524 @@ function AiGenerateTopicsDialog({ open, onClose, chapterId, onSaved }: AiGenerat
             </DialogFooter>
           </>
         )}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function LinkSubjectsDialog({
+  open,
+  onClose,
+  initialTargetStandardId,
+  onLinked,
+}: {
+  open: boolean;
+  onClose: () => void;
+  initialTargetStandardId?: string;
+  onLinked: () => void;
+}) {
+  const token = useAuthStore((s) => s.token);
+  const { toast } = useToast();
+  const { data: boardsData } = useListBoards({ limit: 500 });
+  const { data: allStandardsData } = useListStandards({ limit: 500 });
+
+  const [targetStandardId, setTargetStandardId] = useState<string>(initialTargetStandardId || '');
+  const [sourceBoardId, setSourceBoardId] = useState<string>('');
+  const [sourceStandardId, setSourceStandardId] = useState<string>('');
+  const [selectedSubjectIds, setSelectedSubjectIds] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (open) {
+      setTargetStandardId(initialTargetStandardId || '');
+      setSourceBoardId('');
+      setSourceStandardId('');
+      setSelectedSubjectIds(new Set());
+    }
+  }, [open, initialTargetStandardId]);
+
+  const sourceStandards = (allStandardsData?.data || []).filter((s) =>
+    sourceBoardId ? String(s.boardId) === String(sourceBoardId) : true,
+  );
+
+  const { data: sourceSubjectsData, isLoading: loadingSourceSubjects } = useListSubjects(
+    { standardId: sourceStandardId ? Number(sourceStandardId) : undefined, limit: 500 },
+    { query: { enabled: open && Boolean(sourceStandardId) } as any },
+  );
+
+  const sourceSubjects = sourceSubjectsData?.data || [];
+
+  const isAlreadyInTarget = (s: any) => {
+    if (!targetStandardId) return false;
+    if (String(s.standardId) === String(targetStandardId)) return true;
+    return Array.isArray(s.linkedStandardIds) && s.linkedStandardIds.some((id: unknown) => String(id) === String(targetStandardId));
+  };
+
+  const selectableSubjects = sourceSubjects.filter((s) => !isAlreadyInTarget(s));
+
+  const toggleSubject = (id: string) => {
+    setSelectedSubjectIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    if (selectedSubjectIds.size === selectableSubjects.length) {
+      setSelectedSubjectIds(new Set());
+    } else {
+      setSelectedSubjectIds(new Set(selectableSubjects.map((s) => String(s.id))));
+    }
+  };
+
+  const linkMutation = useMutation({
+    mutationFn: async () => {
+      const res = await fetch('/api/subjects/link', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          subjectIds: Array.from(selectedSubjectIds),
+          targetStandardId,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: 'Failed to link subjects' }));
+        throw new Error(err.error || 'Failed to link subjects');
+      }
+      return res.json();
+    },
+    onSuccess: (res) => {
+      toast({
+        title: `Linked ${res.linkedCount ?? selectedSubjectIds.size} subject(s)!`,
+        description: 'All chapters, topics, and questions are now shared without duplication.',
+      });
+      onLinked();
+      onClose();
+    },
+    onError: (err: Error) => {
+      toast({ variant: 'destructive', title: 'Link failed', description: err.message });
+    },
+  });
+
+  return (
+    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-xl">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Link2 className="h-5 w-5 text-primary" /> Import / Link Subjects from Another Board or Standard
+          </DialogTitle>
+          <DialogDescription>
+            Share existing subjects (along with all their chapters, topics, and questions) into the target standard without duplicating records.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-4 py-2">
+          <div className="space-y-2">
+            <Label>Target Standard (Where to add) <span className="text-destructive">*</span></Label>
+            <Select value={targetStandardId} onValueChange={setTargetStandardId}>
+              <SelectTrigger>
+                <SelectValue placeholder="Select target standard" />
+              </SelectTrigger>
+              <SelectContent>
+                {(allStandardsData?.data || []).map((st) => (
+                  <SelectItem key={st.id} value={String(st.id)}>
+                    {st.boardName ? `${st.boardName} — ` : ''}{st.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-2">
+              <Label>Source Board</Label>
+              <Select
+                value={sourceBoardId}
+                onValueChange={(v) => {
+                  setSourceBoardId(v);
+                  setSourceStandardId('');
+                  setSelectedSubjectIds(new Set());
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Pick source board" />
+                </SelectTrigger>
+                <SelectContent>
+                  {(boardsData?.data || []).map((b) => (
+                    <SelectItem key={b.id} value={String(b.id)}>{b.name} ({b.code})</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-2">
+              <Label>Source Standard</Label>
+              <Select
+                value={sourceStandardId}
+                onValueChange={(v) => {
+                  setSourceStandardId(v);
+                  setSelectedSubjectIds(new Set());
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Pick source standard" />
+                </SelectTrigger>
+                <SelectContent>
+                  {sourceStandards.map((st) => (
+                    <SelectItem key={st.id} value={String(st.id)}>
+                      {st.name}{!sourceBoardId && st.boardName ? ` (${st.boardName})` : ''}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          {sourceStandardId && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <Label>Subjects in Source Standard</Label>
+                {selectableSubjects.length > 0 && (
+                  <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={toggleSelectAll}>
+                    {selectedSubjectIds.size === selectableSubjects.length ? 'Deselect All' : 'Select All'}
+                  </Button>
+                )}
+              </div>
+              {loadingSourceSubjects ? (
+                <Skeleton className="h-32 w-full" />
+              ) : sourceSubjects.length === 0 ? (
+                <p className="text-sm text-muted-foreground py-4 text-center border rounded-md">No subjects found in this source standard.</p>
+              ) : (
+                <ScrollArea className="h-[220px] rounded-md border p-2">
+                  <div className="space-y-1.5">
+                    {sourceSubjects.map((sub: any) => {
+                      const subId = String(sub.id);
+                      const already = isAlreadyInTarget(sub);
+                      const checked = selectedSubjectIds.has(subId);
+                      return (
+                        <div
+                          key={sub.id}
+                          onClick={() => !already && toggleSubject(subId)}
+                          className={`flex items-center gap-3 rounded-md p-2.5 border transition-colors ${
+                            already
+                              ? 'opacity-60 bg-muted/40 cursor-not-allowed'
+                              : checked
+                                ? 'bg-primary/5 border-primary/30 cursor-pointer'
+                                : 'hover:bg-muted/50 cursor-pointer'
+                          }`}
+                        >
+                          <Checkbox checked={already || checked} disabled={already} />
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono text-xs text-muted-foreground">{sub.code}</span>
+                              <span className="font-medium text-sm truncate">{sub.name}</span>
+                            </div>
+                            <p className="text-xs text-muted-foreground">
+                              {sub.chaptersCount ?? 0} chapters · {sub.questionsCount ?? 0} questions
+                            </p>
+                          </div>
+                          {already && <Badge variant="secondary" className="text-[10px]">Already linked</Badge>}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </ScrollArea>
+              )}
+            </div>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>Cancel</Button>
+          <Button
+            onClick={() => linkMutation.mutate()}
+            disabled={!targetStandardId || selectedSubjectIds.size === 0 || linkMutation.isPending}
+          >
+            {linkMutation.isPending ? (
+              <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Linking…</>
+            ) : (
+              <>Link {selectedSubjectIds.size} Subject{selectedSubjectIds.size === 1 ? '' : 's'}</>
+            )}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function LinkChaptersDialog({
+  open,
+  onClose,
+  initialTargetSubjectId,
+  onLinked,
+}: {
+  open: boolean;
+  onClose: () => void;
+  initialTargetSubjectId?: string;
+  onLinked: () => void;
+}) {
+  const token = useAuthStore((s) => s.token);
+  const { toast } = useToast();
+  const { data: boardsData } = useListBoards({ limit: 500 });
+  const { data: allStandardsData } = useListStandards({ limit: 500 });
+  const { data: allSubjectsData } = useListSubjects({ limit: 500 });
+
+  const [targetSubjectId, setTargetSubjectId] = useState<string>(initialTargetSubjectId || '');
+  const [sourceBoardId, setSourceBoardId] = useState<string>('');
+  const [sourceStandardId, setSourceStandardId] = useState<string>('');
+  const [sourceSubjectId, setSourceSubjectId] = useState<string>('');
+  const [selectedChapterIds, setSelectedChapterIds] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (open) {
+      setTargetSubjectId(initialTargetSubjectId || '');
+      setSourceBoardId('');
+      setSourceStandardId('');
+      setSourceSubjectId('');
+      setSelectedChapterIds(new Set());
+    }
+  }, [open, initialTargetSubjectId]);
+
+  const sourceStandards = (allStandardsData?.data || []).filter((s) =>
+    sourceBoardId ? String(s.boardId) === String(sourceBoardId) : true,
+  );
+
+  const { data: filteredSourceSubjectsData } = useListSubjects(
+    { standardId: sourceStandardId ? Number(sourceStandardId) : undefined, limit: 500 },
+    { query: { enabled: open && Boolean(sourceStandardId) } as any },
+  );
+  const sourceSubjects = sourceStandardId ? (filteredSourceSubjectsData?.data || []) : (allSubjectsData?.data || []);
+
+  const { data: sourceChaptersData, isLoading: loadingSourceChapters } = useListChapters(
+    { subjectId: sourceSubjectId ? Number(sourceSubjectId) : undefined, limit: 500 },
+    { query: { enabled: open && Boolean(sourceSubjectId) } as any },
+  );
+
+  const sourceChapters = sourceChaptersData?.data || [];
+
+  const isAlreadyInTarget = (c: any) => {
+    if (!targetSubjectId) return false;
+    if (String(c.subjectId) === String(targetSubjectId)) return true;
+    return Array.isArray(c.linkedSubjectIds) && c.linkedSubjectIds.some((id: unknown) => String(id) === String(targetSubjectId));
+  };
+
+  const selectableChapters = sourceChapters.filter((c) => !isAlreadyInTarget(c));
+
+  const toggleChapter = (id: string) => {
+    setSelectedChapterIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    if (selectedChapterIds.size === selectableChapters.length) {
+      setSelectedChapterIds(new Set());
+    } else {
+      setSelectedChapterIds(new Set(selectableChapters.map((c) => String(c.id))));
+    }
+  };
+
+  const linkMutation = useMutation({
+    mutationFn: async () => {
+      const res = await fetch('/api/chapters/link', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          chapterIds: Array.from(selectedChapterIds),
+          targetSubjectId,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: 'Failed to link chapters' }));
+        throw new Error(err.error || 'Failed to link chapters');
+      }
+      return res.json();
+    },
+    onSuccess: (res) => {
+      toast({
+        title: `Linked ${res.linkedCount ?? selectedChapterIds.size} chapter(s)!`,
+        description: 'All topics and questions in those chapters are now accessible without duplication.',
+      });
+      onLinked();
+      onClose();
+    },
+    onError: (err: Error) => {
+      toast({ variant: 'destructive', title: 'Link failed', description: err.message });
+    },
+  });
+
+  return (
+    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-xl">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Link2 className="h-5 w-5 text-primary" /> Import / Link Chapters from Another Subject
+          </DialogTitle>
+          <DialogDescription>
+            Share existing chapters (with all their topics and questions) into the target subject without duplicating database rows.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-4 py-2">
+          <div className="space-y-2">
+            <Label>Target Subject (Where to add) <span className="text-destructive">*</span></Label>
+            <Select value={targetSubjectId} onValueChange={setTargetSubjectId}>
+              <SelectTrigger>
+                <SelectValue placeholder="Select target subject" />
+              </SelectTrigger>
+              <SelectContent>
+                {(allSubjectsData?.data || []).map((sub: any) => (
+                  <SelectItem key={sub.id} value={String(sub.id)}>
+                    {sub.boardName ? `${sub.boardName} · ` : ''}{sub.standardName ? `${sub.standardName} · ` : ''}{sub.name} ({sub.code})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <div className="space-y-1.5">
+              <Label className="text-xs">Source Board</Label>
+              <Select
+                value={sourceBoardId}
+                onValueChange={(v) => {
+                  setSourceBoardId(v);
+                  setSourceStandardId('');
+                  setSourceSubjectId('');
+                  setSelectedChapterIds(new Set());
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Board" />
+                </SelectTrigger>
+                <SelectContent>
+                  {(boardsData?.data || []).map((b) => (
+                    <SelectItem key={b.id} value={String(b.id)}>{b.name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs">Source Standard</Label>
+              <Select
+                value={sourceStandardId}
+                onValueChange={(v) => {
+                  setSourceStandardId(v);
+                  setSourceSubjectId('');
+                  setSelectedChapterIds(new Set());
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Standard" />
+                </SelectTrigger>
+                <SelectContent>
+                  {sourceStandards.map((st) => (
+                    <SelectItem key={st.id} value={String(st.id)}>{st.name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs">Source Subject</Label>
+              <Select
+                value={sourceSubjectId}
+                onValueChange={(v) => {
+                  setSourceSubjectId(v);
+                  setSelectedChapterIds(new Set());
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder="Subject" />
+                </SelectTrigger>
+                <SelectContent>
+                  {sourceSubjects.map((sub: any) => (
+                    <SelectItem key={sub.id} value={String(sub.id)}>
+                      {sub.name}{!sourceStandardId && sub.standardName ? ` (${sub.standardName})` : ''}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          {sourceSubjectId && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <Label>Chapters in Source Subject</Label>
+                {selectableChapters.length > 0 && (
+                  <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={toggleSelectAll}>
+                    {selectedChapterIds.size === selectableChapters.length ? 'Deselect All' : 'Select All'}
+                  </Button>
+                )}
+              </div>
+              {loadingSourceChapters ? (
+                <Skeleton className="h-32 w-full" />
+              ) : sourceChapters.length === 0 ? (
+                <p className="text-sm text-muted-foreground py-4 text-center border rounded-md">No chapters found in this source subject.</p>
+              ) : (
+                <ScrollArea className="h-[220px] rounded-md border p-2">
+                  <div className="space-y-1.5">
+                    {sourceChapters.map((chap: any) => {
+                      const chapId = String(chap.id);
+                      const already = isAlreadyInTarget(chap);
+                      const checked = selectedChapterIds.has(chapId);
+                      return (
+                        <div
+                          key={chap.id}
+                          onClick={() => !already && toggleChapter(chapId)}
+                          className={`flex items-center gap-3 rounded-md p-2.5 border transition-colors ${
+                            already
+                              ? 'opacity-60 bg-muted/40 cursor-not-allowed'
+                              : checked
+                                ? 'bg-primary/5 border-primary/30 cursor-pointer'
+                                : 'hover:bg-muted/50 cursor-pointer'
+                          }`}
+                        >
+                          <Checkbox checked={already || checked} disabled={already} />
+                          <div className="flex-1 min-w-0">
+                            <p className="font-medium text-sm truncate">
+                              {chap.orderIndex ? `${chap.orderIndex}. ` : ''}{chap.name}
+                            </p>
+                            <p className="text-xs text-muted-foreground">
+                              {chap.topicsCount ?? 0} topics · {chap.questionsCount ?? 0} questions
+                            </p>
+                          </div>
+                          {already && <Badge variant="secondary" className="text-[10px]">Already linked</Badge>}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </ScrollArea>
+              )}
+            </div>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>Cancel</Button>
+          <Button
+            onClick={() => linkMutation.mutate()}
+            disabled={!targetSubjectId || selectedChapterIds.size === 0 || linkMutation.isPending}
+          >
+            {linkMutation.isPending ? (
+              <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Linking…</>
+            ) : (
+              <>Link {selectedChapterIds.size} Chapter{selectedChapterIds.size === 1 ? '' : 's'}</>
+            )}
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );
