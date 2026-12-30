@@ -20,12 +20,13 @@ import { Button } from '@/components/ui/button';
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useToast } from '@/hooks/use-toast';
+import { useAuthStore } from '@/hooks/use-auth';
 import { format, parseISO } from 'date-fns';
 import { FileText, Download, Plus, Loader2, ChevronDown, X, CheckSquare, Square } from 'lucide-react';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -57,23 +58,53 @@ function diffClass(d: string) {
 export default function PapersPage() {
   const { data, isLoading } = useListPapers();
   const exportPaper = useExportPaper();
+  const token = useAuthStore((s) => s.token);
   const { toast } = useToast();
   const [exportingId, setExportingId] = useState<number | null>(null);
   const [isSheetOpen, setIsSheetOpen] = useState(false);
 
   const handleExport = (id: number) => {
     setExportingId(id);
+    // Open synchronously on user click to satisfy popup blockers
+    const previewWin = window.open('', '_blank');
     exportPaper.mutate({ id }, {
-      onSuccess: (res) => {
-        if (res.success && res.downloadUrl) {
-          window.open(res.downloadUrl, '_blank');
-          toast({ title: 'Export started', description: 'Your PDF is downloading.' });
-        } else {
-          toast({ variant: 'destructive', title: 'Export failed' });
+      onSuccess: async (res) => {
+        try {
+          if (res.success && res.downloadUrl) {
+            const resp = await fetch(res.downloadUrl, {
+              headers: token ? { Authorization: `Bearer ${token}` } : {},
+            });
+            if (!resp.ok) {
+              throw new Error(`Failed to fetch printable paper (${resp.status})`);
+            }
+            const html = await resp.text();
+            if (previewWin) {
+              previewWin.document.open();
+              previewWin.document.write(html);
+              previewWin.document.close();
+            } else {
+              const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+              const blobUrl = URL.createObjectURL(blob);
+              const link = document.createElement('a');
+              link.href = blobUrl;
+              link.download = `paper-${id}.html`;
+              link.click();
+              setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+            }
+            toast({ title: 'Export ready', description: 'Use Print / Save as PDF in the opened window.' });
+          } else {
+            previewWin?.close();
+            toast({ variant: 'destructive', title: 'Export failed' });
+          }
+        } catch (err: any) {
+          previewWin?.close();
+          toast({ variant: 'destructive', title: 'Export failed', description: err?.message || 'Unable to open PDF preview' });
+        } finally {
+          setExportingId(null);
         }
-        setExportingId(null);
       },
       onError: (err) => {
+        previewWin?.close();
         toast({ variant: 'destructive', title: 'Export failed', description: err.message });
         setExportingId(null);
       },
@@ -95,6 +126,9 @@ export default function PapersPage() {
           <SheetContent side="right" className="!max-w-3xl w-[95vw] overflow-hidden flex flex-col p-0">
             <SheetHeader className="px-6 py-4 border-b shrink-0">
               <SheetTitle>Create Exam Paper</SheetTitle>
+              <SheetDescription className="sr-only">
+                Select curriculum filters and questions to generate a new exam paper.
+              </SheetDescription>
             </SheetHeader>
             <div className="flex-1 overflow-hidden">
               <CreatePaperForm onSuccess={() => setIsSheetOpen(false)} />

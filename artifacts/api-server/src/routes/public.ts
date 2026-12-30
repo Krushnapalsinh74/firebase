@@ -1,10 +1,18 @@
 import { Router } from "express";
 import { firestore, snapshotToArr } from "@workspace/db";
+import { requireAuth } from "../lib/auth.js";
 
 const router = Router();
 
-router.get("/public/data", async (req, res) => {
+router.get("/public/data", requireAuth, async (req, res) => {
   try {
+    const caller = (req as any).user;
+    const isPrivileged = caller?.role === "admin" || caller?.role === "superadmin";
+    if (!isPrivileged) {
+      res.status(403).json({ error: "Admin access required for full data export" });
+      return;
+    }
+
     const lang = req.query.lang as string;
 
     const [

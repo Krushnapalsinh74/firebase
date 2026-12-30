@@ -64,6 +64,13 @@ import { Textarea } from '@/components/ui/textarea';
 interface AiTopic {
   name: string;
   description: string;
+  orderIndex?: number;
+}
+
+interface AiChapter {
+  name: string;
+  orderIndex?: number;
+  description?: string;
 }
 
 export default function HierarchyPage() {
@@ -579,6 +586,7 @@ function ChaptersTab({ subjectId, onSelectChapter }: { subjectId?: string | numb
   };
 
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [aiDialogOpen, setAiDialogOpen] = useState(false);
   const [name, setName] = useState('');
   const [orderIndex, setOrderIndex] = useState('1');
   const [selectedSubject, setSelectedSubject] = useState<string>(subjectId ? String(subjectId) : '');
@@ -629,9 +637,20 @@ function ChaptersTab({ subjectId, onSelectChapter }: { subjectId?: string | numb
             <CardTitle>Chapters</CardTitle>
             <CardDescription>Subject chapters. Click to see its topics.</CardDescription>
           </div>
-          <Button size="sm" onClick={openDialog}>
-            <Plus className="mr-2 h-4 w-4" /> Add Chapter
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setAiDialogOpen(true)}
+              className="border-primary/50 text-primary hover:bg-primary/10"
+            >
+              <Sparkles className="mr-2 h-4 w-4" />
+              Generate with AI
+            </Button>
+            <Button size="sm" onClick={openDialog}>
+              <Plus className="mr-2 h-4 w-4" /> Add Chapter
+            </Button>
+          </div>
         </CardHeader>
         <CardContent>
           {isLoading ? <Skeleton className="h-64 w-full" /> : (
@@ -679,7 +698,11 @@ function ChaptersTab({ subjectId, onSelectChapter }: { subjectId?: string | numb
                 ))}
                 {(!data?.data || data.data.length === 0) && (
                   <TableRow>
-                    <TableCell colSpan={4} className="h-24 text-center text-muted-foreground">{subjectId ? 'No chapters found.' : 'Select a subject first, or add a chapter for any subject.'}</TableCell>
+                    <TableCell colSpan={4} className="h-24 text-center text-muted-foreground">
+                      {subjectId
+                        ? 'No chapters yet. Add one manually or use "Generate with AI" to auto-populate.'
+                        : 'Select a subject first, or add/generate chapters for any subject.'}
+                    </TableCell>
                   </TableRow>
                 )}
               </TableBody>
@@ -752,23 +775,91 @@ function ChaptersTab({ subjectId, onSelectChapter }: { subjectId?: string | numb
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <AiGenerateChaptersDialog
+        open={aiDialogOpen}
+        onClose={() => setAiDialogOpen(false)}
+        initialSubjectId={subjectId ? Number(subjectId) : undefined}
+        subjects={subjectsData?.data || []}
+        syllabusCategories={syllabusCategories || []}
+        onSaved={() => {
+          queryClient.invalidateQueries({ queryKey: getListChaptersQueryKey() });
+          queryClient.invalidateQueries({ queryKey: getListChapterSyllabusCategoriesQueryKey() });
+        }}
+      />
     </>
   );
 }
 
 function TopicsTab({ chapterId }: { chapterId?: string | number }) {
-  const { data, isLoading } = useListTopics({ chapterId: chapterId ? Number(chapterId) : undefined });
+  const { data, isLoading } = useListTopics({ chapterId: chapterId ? Number(chapterId) : undefined, limit: 100 });
   const { data: chaptersData } = useListChapters({});
   const deleteTopic = useDeleteTopic();
   const createTopic = useCreateTopic();
   const queryClient = useQueryClient();
+  const token = useAuthStore((s) => s.token);
   const { toast } = useToast();
 
   const [aiDialogOpen, setAiDialogOpen] = useState(false);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [name, setName] = useState('');
+  const [orderIndex, setOrderIndex] = useState('1');
   const [description, setDescription] = useState('');
   const [selectedChapter, setSelectedChapter] = useState<string>(chapterId ? String(chapterId) : '');
+  const [orderDrafts, setOrderDrafts] = useState<Record<number, string>>({});
+
+  useEffect(() => {
+    setOrderDrafts({});
+  }, [data?.data]);
+
+  const dirtyOrderItems = (data?.data || [])
+    .map((item) => {
+      const draft = orderDrafts[item.id];
+      if (draft === undefined) return null;
+      const parsed = parseInt(draft, 10);
+      const currentOrder = typeof (item as any).orderIndex === 'number' ? (item as any).orderIndex : undefined;
+      if (isNaN(parsed) || parsed === currentOrder) return null;
+      return { id: item.id, orderIndex: parsed };
+    })
+    .filter((x): x is { id: number; orderIndex: number } => x !== null);
+
+  const itemsToSave = dirtyOrderItems.length === 0
+    ? []
+    : (data?.data || [])
+        .map((item, idx) => {
+          const draft = orderDrafts[item.id];
+          const currentOrder = typeof (item as any).orderIndex === 'number' ? (item as any).orderIndex : undefined;
+          const parsed = draft !== undefined ? parseInt(draft, 10) : (currentOrder ?? idx + 1);
+          if (isNaN(parsed) || parsed === currentOrder) return null;
+          return { id: item.id, orderIndex: parsed };
+        })
+        .filter((x): x is { id: number; orderIndex: number } => x !== null);
+
+  const reorderMutation = useMutation({
+    mutationFn: async (items: Array<{ id: number; orderIndex: number }>) => {
+      const res = await fetch('/api/topics/reorder', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ items }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: 'Failed to save order' }));
+        throw new Error(err.error || 'Failed to save topic order');
+      }
+      return res.json();
+    },
+    onSuccess: (_data, vars) => {
+      toast({ title: `Updated order for ${vars.length} topic${vars.length === 1 ? '' : 's'}!` });
+      setOrderDrafts({});
+      queryClient.invalidateQueries({ queryKey: getListTopicsQueryKey() });
+    },
+    onError: (err: Error) => {
+      toast({ variant: 'destructive', title: 'Failed to update order', description: err.message });
+    },
+  });
 
   const handleDelete = (id: number) => {
     deleteTopic.mutate({ id }, {
@@ -787,8 +878,16 @@ function TopicsTab({ chapterId }: { chapterId?: string | number }) {
       toast({ variant: 'destructive', title: 'Name and chapter are required' });
       return;
     }
+    const parsedOrder = parseInt(orderIndex, 10);
     createTopic.mutate(
-      { data: { name: name.trim(), description: description.trim() || undefined, chapterId: /^\d+$/.test(selectedChapter) ? parseInt(selectedChapter) : selectedChapter as any } },
+      {
+        data: {
+          name: name.trim(),
+          description: description.trim() || undefined,
+          orderIndex: !isNaN(parsedOrder) && parsedOrder > 0 ? parsedOrder : undefined,
+          chapterId: /^\d+$/.test(selectedChapter) ? parseInt(selectedChapter) : selectedChapter as any,
+        } as any,
+      },
       {
         onSuccess: () => {
           toast({ title: 'Topic created!' });
@@ -805,20 +904,38 @@ function TopicsTab({ chapterId }: { chapterId?: string | number }) {
 
   const openAddDialog = () => {
     setSelectedChapter(chapterId ? String(chapterId) : '');
+    const maxOrd = (data?.data || []).reduce(
+      (mx, t: any) => Math.max(mx, typeof t.orderIndex === 'number' ? t.orderIndex : 0),
+      0
+    );
+    setOrderIndex(String(maxOrd > 0 ? maxOrd + 1 : (data?.data?.length || 0) + 1));
     setAddDialogOpen(true);
   };
 
   return (
     <>
       <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
+        <CardHeader className="flex flex-row items-center justify-between gap-2 flex-wrap">
           <div>
             <CardTitle>Topics</CardTitle>
             <CardDescription>
-              {chapterId ? 'Specific learning topics for the selected chapter.' : 'Select a chapter first to see its topics.'}
+              {chapterId ? 'Specific learning topics for the selected chapter. Set Order numbers to sort topics.' : 'Select a chapter first to see its topics.'}
             </CardDescription>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            {dirtyOrderItems.length > 0 && (
+              <Button
+                size="sm"
+                onClick={() => reorderMutation.mutate(itemsToSave)}
+                disabled={reorderMutation.isPending}
+              >
+                {reorderMutation.isPending ? (
+                  <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Saving Order…</>
+                ) : (
+                  <>Save Order ({dirtyOrderItems.length})</>
+                )}
+              </Button>
+            )}
             <Button
               size="sm"
               variant="outline"
@@ -839,6 +956,7 @@ function TopicsTab({ chapterId }: { chapterId?: string | number }) {
             <Table>
               <TableHeader>
                 <TableRow>
+                  <TableHead className="w-[100px]">Order</TableHead>
                   <TableHead>Name</TableHead>
                   <TableHead>Description</TableHead>
                   <TableHead>Questions</TableHead>
@@ -847,8 +965,30 @@ function TopicsTab({ chapterId }: { chapterId?: string | number }) {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {data?.data.map((item) => (
+                {data?.data.map((item, idx) => {
+                  const rawOrder =
+                    orderDrafts[item.id] !== undefined
+                      ? orderDrafts[item.id]
+                      : typeof (item as any).orderIndex === 'number'
+                      ? String((item as any).orderIndex)
+                      : String(idx + 1);
+                  return (
                   <TableRow key={item.id}>
+                    <TableCell>
+                      <Input
+                        type="number"
+                        min={1}
+                        value={rawOrder}
+                        onChange={(e) => setOrderDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && itemsToSave.length > 0) {
+                            reorderMutation.mutate(itemsToSave);
+                          }
+                        }}
+                        className="h-8 w-20 text-center font-mono text-xs"
+                        title="Topic order number (click Save Order after changing)"
+                      />
+                    </TableCell>
                     <TableCell className="font-medium">{item.name}</TableCell>
                     <TableCell className="text-muted-foreground text-sm max-w-sm truncate">{item.description ?? '—'}</TableCell>
                     <TableCell>
@@ -875,10 +1015,11 @@ function TopicsTab({ chapterId }: { chapterId?: string | number }) {
                       </AlertDialog>
                     </TableCell>
                   </TableRow>
-                ))}
+                  );
+                })}
                 {(!data?.data || data.data.length === 0) && (
                   <TableRow>
-                    <TableCell colSpan={5} className="h-24 text-center text-muted-foreground">
+                    <TableCell colSpan={6} className="h-24 text-center text-muted-foreground">
                       {chapterId
                         ? 'No topics yet. Add one manually or use "Generate with AI" to auto-populate.'
                         : 'Select a chapter from the Chapters tab first.'}
@@ -916,6 +1057,11 @@ function TopicsTab({ chapterId }: { chapterId?: string | number }) {
               <Input id="topic-name" placeholder="e.g. Euclid's Division Lemma" value={name} onChange={e => setName(e.target.value)} />
             </div>
             <div className="space-y-2">
+              <Label htmlFor="topic-order">Order / Topic Number</Label>
+              <Input id="topic-order" type="number" min={1} placeholder="1" value={orderIndex} onChange={e => setOrderIndex(e.target.value)} className="w-32" />
+              <p className="text-xs text-muted-foreground">Used to sort topics in order within this chapter.</p>
+            </div>
+            <div className="space-y-2">
               <Label htmlFor="topic-desc">Description</Label>
               <Textarea id="topic-desc" placeholder="Optional description of this topic" value={description} onChange={e => setDescription(e.target.value)} rows={3} />
             </div>
@@ -940,6 +1086,334 @@ function TopicsTab({ chapterId }: { chapterId?: string | number }) {
         />
       )}
     </>
+  );
+}
+
+interface AiGenerateChaptersDialogProps {
+  open: boolean;
+  onClose: () => void;
+  initialSubjectId?: number;
+  subjects: any[];
+  syllabusCategories: string[];
+  onSaved: () => void;
+}
+
+function AiGenerateChaptersDialog({
+  open,
+  onClose,
+  initialSubjectId,
+  subjects,
+  syllabusCategories,
+  onSaved,
+}: AiGenerateChaptersDialogProps) {
+  const { toast } = useToast();
+  const token = useAuthStore((s) => s.token);
+  const { data: providers } = useListAiProviders();
+
+  const [targetSubjectId, setTargetSubjectId] = useState<string>(initialSubjectId ? String(initialSubjectId) : '');
+  const [providerId, setProviderId] = useState<string>('');
+  const [model, setModel] = useState<string>('');
+  const [syllabus, setSyllabus] = useState<string>('__none__');
+  const [customSyllabus, setCustomSyllabus] = useState<string>('');
+
+  const [step, setStep] = useState<'config' | 'review'>('config');
+  const [generatedChapters, setGeneratedChapters] = useState<AiChapter[]>([]);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [subjectName, setSubjectName] = useState('');
+
+  const selectedProvider = providers?.find((p) => p.id === Number(parseInt(providerId)));
+
+  useEffect(() => {
+    if (open) {
+      if (initialSubjectId) {
+        setTargetSubjectId(String(initialSubjectId));
+      }
+      if (providers && providers.length > 0 && !providerId) {
+        const active = providers.find((p) => p.isActive) || providers[0];
+        if (active) {
+          setProviderId(active.id.toString());
+          if (active.defaultModel) {
+            setModel(active.defaultModel);
+          } else if (active.availableModels && active.availableModels.length > 0) {
+            setModel(active.availableModels[0]);
+          }
+        }
+      }
+    }
+  }, [open, initialSubjectId, providers, providerId]);
+
+  const resolvedSyllabus =
+    syllabus === '__custom__' ? customSyllabus.trim() || null : syllabus === '__none__' ? null : syllabus;
+
+  const generateMutation = useMutation({
+    mutationFn: async () => {
+      if (!targetSubjectId) {
+        throw new Error('Please select a subject first.');
+      }
+      if (syllabus === '__custom__' && !customSyllabus.trim()) {
+        throw new Error('Please enter a custom syllabus category name.');
+      }
+      const res = await fetch('/api/chapters/ai-generate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          subjectId: /^\d+$/.test(targetSubjectId) ? parseInt(targetSubjectId) : targetSubjectId,
+          providerId: parseInt(providerId),
+          model,
+          syllabus: resolvedSyllabus,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: 'Unknown error' }));
+        throw new Error(err.error ?? 'Generation failed');
+      }
+      return res.json() as Promise<{ chapters: AiChapter[]; subjectName: string }>;
+    },
+    onSuccess: (data) => {
+      setGeneratedChapters(data.chapters);
+      setSubjectName(data.subjectName);
+      setSelected(new Set(data.chapters.map((_, i) => i)));
+      setStep('review');
+    },
+    onError: (err: Error) => {
+      toast({ variant: 'destructive', title: 'Generation failed', description: err.message });
+    },
+  });
+
+  const saveMutation = useMutation({
+    mutationFn: async () => {
+      const toSave = generatedChapters.filter((_, i) => selected.has(i));
+      const res = await fetch('/api/chapters/bulk', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          subjectId: /^\d+$/.test(targetSubjectId) ? parseInt(targetSubjectId) : targetSubjectId,
+          chapters: toSave,
+          syllabus: resolvedSyllabus,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: 'Unknown error' }));
+        throw new Error(err.error ?? 'Save failed');
+      }
+      return res.json() as Promise<{ saved: number }>;
+    },
+    onSuccess: (data) => {
+      toast({ title: `${data.saved} chapters saved!`, description: 'Added to subject successfully.' });
+      onSaved();
+      handleClose();
+    },
+    onError: (err: Error) => {
+      toast({ variant: 'destructive', title: 'Save failed', description: err.message });
+    },
+  });
+
+  const handleClose = () => {
+    setStep('config');
+    setGeneratedChapters([]);
+    setSelected(new Set());
+    onClose();
+  };
+
+  const toggleSelect = (idx: number) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  };
+
+  const selectAll = () => setSelected(new Set(generatedChapters.map((_, i) => i)));
+  const deselectAll = () => setSelected(new Set());
+
+  return (
+    <Dialog open={open} onOpenChange={(o) => { if (!o) handleClose(); }}>
+      <DialogContent className="max-w-2xl">
+        {step === 'config' ? (
+          <>
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <Sparkles className="h-5 w-5 text-primary" />
+                AI Chapter Generator
+              </DialogTitle>
+              <DialogDescription>
+                AI will analyze the subject, board, and grade to suggest complete curriculum-aligned chapters in order. You can review and select which ones to save.
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-4 py-2">
+              <div className="space-y-2">
+                <Label>Subject <span className="text-destructive">*</span></Label>
+                <Select value={targetSubjectId} onValueChange={setTargetSubjectId}>
+                  <SelectTrigger>
+                    <SelectValue placeholder="Select subject" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {subjects.map((s) => (
+                      <SelectItem key={s.id} value={String(s.id)}>
+                        {s.name} ({s.code}) — {s.standardName}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label>AI Provider</Label>
+                  <Select
+                    value={providerId}
+                    onValueChange={(v) => {
+                      setProviderId(v);
+                      const p = providers?.find((item) => item.id === Number(parseInt(v)));
+                      setModel(p?.defaultModel || p?.availableModels?.[0] || '');
+                    }}
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Select provider" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {providers?.map((p) => (
+                        <SelectItem key={p.id} value={p.id.toString()}>{p.name}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-2">
+                  <Label>Model</Label>
+                  <Select value={model} onValueChange={setModel} disabled={!providerId}>
+                    <SelectTrigger>
+                      <SelectValue placeholder="Select model" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {selectedProvider?.availableModels?.map((m) => (
+                        <SelectItem key={m} value={m}>{m}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <Label>Syllabus Category (Optional)</Label>
+                <Select value={syllabus} onValueChange={setSyllabus}>
+                  <SelectTrigger>
+                    <SelectValue placeholder="Select syllabus" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__none__">None / General</SelectItem>
+                    {syllabusCategories.map((cat) => (
+                      <SelectItem key={cat} value={cat}>{cat}</SelectItem>
+                    ))}
+                    <SelectItem value="__custom__">+ Add Custom Category...</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              {syllabus === '__custom__' && (
+                <div className="space-y-2">
+                  <Label htmlFor="ai-chap-custom-syllabus">Custom Category Name <span className="text-destructive">*</span></Label>
+                  <Input
+                    id="ai-chap-custom-syllabus"
+                    placeholder="e.g. NEET, MHT-CET"
+                    value={customSyllabus}
+                    onChange={(e) => setCustomSyllabus(e.target.value)}
+                  />
+                </div>
+              )}
+
+              <div className="rounded-md bg-muted/60 px-4 py-3 text-sm text-muted-foreground">
+                AI will list the official curriculum chapters for this subject (skipping chapters that already exist). You can review and deselect any before saving.
+              </div>
+            </div>
+
+            <DialogFooter>
+              <Button variant="outline" onClick={handleClose}>Cancel</Button>
+              <Button
+                onClick={() => generateMutation.mutate()}
+                disabled={!targetSubjectId || !providerId || !model || generateMutation.isPending}
+              >
+                {generateMutation.isPending ? (
+                  <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Generating…</>
+                ) : (
+                  <><Sparkles className="mr-2 h-4 w-4" /> Generate Chapters</>
+                )}
+              </Button>
+            </DialogFooter>
+          </>
+        ) : (
+          <>
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <CheckCircle2 className="h-5 w-5 text-green-500" />
+                Review Generated Chapters
+              </DialogTitle>
+              <DialogDescription>
+                AI generated {generatedChapters.length} chapters for <strong>{subjectName}</strong>.
+                Select the ones you want to save — {selected.size} selected.
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="flex gap-2 text-sm">
+              <button onClick={selectAll} className="text-primary hover:underline">Select all</button>
+              <span className="text-muted-foreground">·</span>
+              <button onClick={deselectAll} className="text-muted-foreground hover:underline">Deselect all</button>
+            </div>
+
+            <ScrollArea className="h-[360px] rounded-md border p-2">
+              <div className="space-y-2">
+                {generatedChapters.map((chap, i) => (
+                  <div
+                    key={i}
+                    className={`flex items-start gap-3 rounded-lg p-3 cursor-pointer transition-colors ${selected.has(i) ? 'bg-primary/5 border border-primary/20' : 'hover:bg-muted/50'}`}
+                    onClick={() => toggleSelect(i)}
+                  >
+                    <Checkbox
+                      checked={selected.has(i)}
+                      onCheckedChange={() => toggleSelect(i)}
+                      className="mt-0.5"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <p className="font-medium text-sm flex items-center gap-2">
+                        <span className="text-xs font-mono text-muted-foreground bg-muted px-1.5 py-0.5 rounded">
+                          Ch.{chap.orderIndex ?? i + 1}
+                        </span>
+                        <span>{chap.name}</span>
+                      </p>
+                      {chap.description && (
+                        <p className="text-xs text-muted-foreground mt-1">{chap.description}</p>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </ScrollArea>
+
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setStep('config')}>Back</Button>
+              <Button
+                onClick={() => saveMutation.mutate()}
+                disabled={selected.size === 0 || saveMutation.isPending}
+              >
+                {saveMutation.isPending ? (
+                  <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Saving…</>
+                ) : (
+                  <>Save {selected.size} Chapter{selected.size !== 1 ? 's' : ''}</>
+                )}
+              </Button>
+            </DialogFooter>
+          </>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -1154,7 +1628,23 @@ function AiGenerateTopicsDialog({ open, onClose, chapterId, onSaved }: AiGenerat
                     <Checkbox
                       checked={selected.has(i)}
                       onCheckedChange={() => toggleSelect(i)}
-                      className="mt-0.5"
+                      className="mt-1.5"
+                    />
+                    <Input
+                      type="number"
+                      min={1}
+                      value={topic.orderIndex ?? i + 1}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => {
+                        const val = parseInt(e.target.value, 10);
+                        setGeneratedTopics((prev) =>
+                          prev.map((item, idx) =>
+                            idx === i ? { ...item, orderIndex: !isNaN(val) && val > 0 ? val : undefined } : item
+                          )
+                        );
+                      }}
+                      className="h-7 w-16 text-center font-mono text-xs shrink-0"
+                      title="Topic order number"
                     />
                     <div className="flex-1 min-w-0">
                       <p className="font-medium text-sm">{topic.name}</p>

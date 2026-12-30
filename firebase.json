@@ -4,8 +4,10 @@
     "public": "artifacts/kpark-admin/dist/public",
     "ignore": [
       "firebase.json",
-      "**/.*",
-      "**/node_modules/**"
+      "**/.git/**",
+      "**/.DS_Store",
+      "**/.env*",
+      "node_modules/**"
     ],
     "rewrites": [
       {
@@ -20,6 +22,34 @@
       {
         "source": "/kparkadmin",
         "destination": "/kparkadmin/index.html"
+      },
+      {
+        "source": "/mevadaschool",
+        "destination": "/kparkadmin/index.html"
+      },
+      {
+        "source": "/mevadaschool/admin",
+        "destination": "/kparkadmin/index.html"
+      },
+      {
+        "source": "/mevadaschool/**",
+        "destination": "/kparkadmin/index.html"
+      },
+      {
+        "source": "/mevadaschooladmin",
+        "destination": "/kparkadmin/index.html"
+      },
+      {
+        "source": "/mevadaschooladmin/**",
+        "destination": "/kparkadmin/index.html"
+      },
+      {
+        "source": "/student/**",
+        "destination": "/student/index.html"
+      },
+      {
+        "source": "/student",
+        "destination": "/student/index.html"
       },
       {
         "source": "**",

@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { firestore, nextId, docToObj, nowTs } from "@workspace/db";
 import { requireAuth } from "../lib/auth.js";
+import { buildStudentSubscriptionStatus } from "../lib/subscription.js";
 import Razorpay from "razorpay";
 import crypto from "crypto";
 
@@ -78,13 +79,202 @@ router.post("/payments/test-keys", requireAuth, async (req, res) => {
   }
 });
 
-// ── POST /payments/order & /payments/create-order — Create Razorpay Order ───
-router.post(["/payments/order", "/payments/create-order"], async (req, res) => {
+async function activateUserPlanFromOrder(orderData: any, paymentId: string) {
+  const targetUserId = orderData?.userId;
+  const targetEmail = String(orderData?.userEmail || "").trim().toLowerCase();
+  const planId = orderData?.planId;
+  if (!planId || !targetUserId) return;
+
+  const planDoc = await firestore.collection("plans").doc(String(planId)).get();
+  const plan = docToObj(planDoc) as any;
+
+  const now = nowTs();
+  const purchasedAtIso = new Date().toISOString();
+
+  let expireAt: string | null = null;
+  if (plan?.durationDays && Number(plan.durationDays) > 0) {
+    const expiryDate = new Date();
+    expiryDate.setDate(expiryDate.getDate() + Number(plan.durationDays));
+    expireAt = expiryDate.toISOString();
+  }
+
+  const rawLimit = plan?.questionLimit;
+  const questionLimit: number | null =
+    rawLimit === null || rawLimit === undefined || rawLimit === ""
+      ? null
+      : Number(rawLimit);
+  const rawScope = String(plan?.accessScope || orderData?.accessScope || "all").toLowerCase();
+  const accessScope: "all" | "board" | "standard" | "subject" | "chapter" =
+    rawScope === "board" || rawScope === "standard" || rawScope === "subject" || rawScope === "chapter"
+      ? rawScope
+      : "all";
+  const effectiveBoardId = plan?.boardId ?? orderData?.boardId ?? null;
+  const effectiveStandardId = plan?.standardId ?? orderData?.standardId ?? null;
+  const effectiveSubjectId = plan?.subjectId ?? orderData?.subjectId ?? null;
+  const effectiveChapterId = plan?.chapterId ?? orderData?.chapterId ?? null;
+
+  const unlockedBoardIds =
+    accessScope === "board" && effectiveBoardId ? [String(effectiveBoardId)] : [];
+  const unlockedStandardIds =
+    accessScope === "standard" && effectiveStandardId ? [String(effectiveStandardId)] : [];
+  const unlockedSubjectIds =
+    (accessScope === "subject" || accessScope === "chapter") && effectiveSubjectId
+      ? [String(effectiveSubjectId)]
+      : [];
+  const unlockedChapterIds =
+    accessScope === "chapter" && effectiveChapterId ? [String(effectiveChapterId)] : [];
+
+  const planPayload = {
+    userId: targetUserId,
+    userEmail: targetEmail,
+    planId,
+    planName: plan?.name || orderData?.planName || "Plan Subscription",
+    accessScope,
+    boardId: effectiveBoardId,
+    standardId: effectiveStandardId,
+    subjectId: effectiveSubjectId,
+    chapterId: effectiveChapterId,
+    unlockedBoardIds,
+    unlockedStandardIds,
+    unlockedSubjectIds,
+    unlockedChapterIds,
+    questionLimit,
+    questionsUsed: 0,
+    usedQuestionsCount: 0,
+    questionsRemaining: questionLimit,
+    aiTutorEnabled: plan?.aiTutorEnabled !== undefined ? Boolean(plan.aiTutorEnabled) : true,
+    isActive: true,
+    purchasedAt: purchasedAtIso,
+    activatedAt: now,
+    expireAt,
+    lastUsedAt: null,
+    orderId: orderData?.razorpayOrderId || orderData?.id || null,
+    paymentId,
+    amountPaid: Number(orderData?.amount ?? plan?.price ?? 0),
+    currency: orderData?.currency || "INR",
+    updatedAt: now,
+  };
+
+  const existingUserPlansSnap = await firestore
+    .collection("user_plans")
+    .where("userId", "==", targetUserId)
+    .limit(1)
+    .get();
+
+  if (!existingUserPlansSnap.empty) {
+    await existingUserPlansSnap.docs[0].ref.update(planPayload);
+  } else {
+    const userPlanId = await nextId("user_plans");
+    await firestore.collection("user_plans").doc(String(userPlanId)).set({
+      id: userPlanId,
+      ...planPayload,
+      createdAt: now,
+    });
+  }
+
+  const userDocRef = firestore.collection("users").doc(String(targetUserId));
+  const userDocSnap = await userDocRef.get();
+  if (userDocSnap.exists) {
+    await userDocRef.update({
+      activePlanId: planId,
+      activePlanName: planPayload.planName,
+      questionLimit,
+      questionsUsed: 0,
+      usedQuestionsCount: 0,
+      questionsRemaining: questionLimit,
+      hasActivePlan: true,
+      planPurchasedAt: purchasedAtIso,
+      planExpireAt: expireAt,
+      lastUsedAt: null,
+      updatedAt: now,
+    });
+  }
+}
+
+async function reconcileOrderWithRazorpay(orderDoc: FirebaseFirestore.DocumentSnapshot, orderData: any) {
+  if (!orderData?.razorpayOrderId || orderData?.status === "paid") {
+    return {
+      paid: orderData?.status === "paid",
+      failed: false,
+      failureReason: null as string | null,
+      paymentId: orderData?.razorpayPaymentId || null,
+    };
+  }
+  const razorpay = await getRazorpay();
+  if (!razorpay) return { paid: false, failed: false, failureReason: null as string | null, paymentId: null };
+
   try {
-    const { planId, promoCode, email, studentEmail, studentName } = req.body;
+    const paymentsRes: any = await razorpay.orders.fetchPayments(orderData.razorpayOrderId);
+    const items: any[] = Array.isArray(paymentsRes?.items) ? paymentsRes.items : [];
+    let paidPayment = items.find((p) => p?.status === "captured");
+
+    if (!paidPayment) {
+      const authPayment = items.find((p) => p?.status === "authorized");
+      if (authPayment) {
+        try {
+          await razorpay.payments.capture(authPayment.id, authPayment.amount, authPayment.currency || "INR");
+          paidPayment = { ...authPayment, status: "captured" };
+        } catch {
+          const refetched: any = await razorpay.payments.fetch(authPayment.id).catch(() => null);
+          if (refetched?.status === "captured") {
+            paidPayment = refetched;
+          }
+        }
+      }
+    }
+
+    if (!paidPayment) {
+      const rzpOrder: any = await razorpay.orders.fetch(orderData.razorpayOrderId).catch(() => null);
+      if (rzpOrder?.status === "paid") {
+        paidPayment = { id: `rzp_ord_${orderData.razorpayOrderId}`, status: "captured" };
+      }
+    }
+
+    if (paidPayment) {
+      const now = nowTs();
+      await orderDoc.ref.update({
+        razorpayPaymentId: paidPayment.id,
+        status: "paid",
+        paidAt: now,
+        updatedAt: now,
+      });
+      await activateUserPlanFromOrder(orderData, paidPayment.id);
+      return { paid: true, failed: false, failureReason: null, paymentId: paidPayment.id };
+    }
+
+    const failedPayment = items.find((p) => p?.status === "failed");
+    if (failedPayment) {
+      const reason =
+        failedPayment.error_description ||
+        failedPayment.error_reason ||
+        failedPayment.error_code ||
+        "Payment failed on Razorpay.";
+      await orderDoc.ref.update({
+        razorpayPaymentId: failedPayment.id,
+        status: "failed",
+        failureReason: reason,
+        updatedAt: nowTs(),
+      }).catch(() => {});
+      return { paid: false, failed: true, failureReason: reason, paymentId: failedPayment.id };
+    }
+  } catch (err) {
+    console.warn("Razorpay reconcile check failed:", (err as any)?.message || err);
+  }
+  return { paid: false, failed: false, failureReason: null, paymentId: null };
+}
+
+// ── POST /payments/order & /payments/create-order — Create Razorpay Order ───
+router.post(["/payments/order", "/payments/create-order"], requireAuth, async (req, res) => {
+  try {
+    const { planId, promoCode, boardId, standardId, subjectId, chapterId, email, studentEmail } = req.body;
     const user = (req as any).user;
-    const userEmail = user?.email || email || studentEmail || "student@kpark.com";
-    const userId = user?.userId || user?.id || user?.uid || userEmail.replace(/[^a-zA-Z0-9]/g, "_");
+    const userEmail = String(user?.email || email || studentEmail || "").trim().toLowerCase();
+    const userId = user?.userId || user?.id || user?.uid;
+
+    if (!userId) {
+      res.status(401).json({ error: "Authenticated student user required" });
+      return;
+    }
 
     if (!planId) {
       res.status(400).json({ error: "planId is required" });
@@ -98,6 +288,96 @@ router.post(["/payments/order", "/payments/create-order"], async (req, res) => {
       return;
     }
 
+    const rawScope = String(plan.accessScope || "all").toLowerCase();
+    const accessScope: "all" | "board" | "standard" | "subject" | "chapter" =
+      rawScope === "board" || rawScope === "standard" || rawScope === "subject" || rawScope === "chapter"
+        ? rawScope
+        : "all";
+    const resolvedBoardId =
+      accessScope !== "all" ? (plan.boardId ?? boardId ?? null) : null;
+    const resolvedStandardId =
+      accessScope === "standard" || accessScope === "subject" || accessScope === "chapter"
+        ? (plan.standardId ?? standardId ?? null)
+        : null;
+    const resolvedSubjectId =
+      accessScope === "subject" || accessScope === "chapter"
+        ? (plan.subjectId ?? subjectId ?? null)
+        : null;
+    const resolvedChapterId =
+      accessScope === "chapter" ? (plan.chapterId ?? chapterId ?? null) : null;
+
+    let price = Number(plan.price || 0);
+    if (promoCode && plan.promoCode && String(promoCode).trim().toUpperCase() === String(plan.promoCode).trim().toUpperCase()) {
+      const discount = Number(plan.discountPercent || 0);
+      if (discount > 0 && discount <= 100) {
+        price = price - (price * discount / 100);
+      }
+    }
+
+    // Free Starter Plan (₹0) — instant server-side activation without Razorpay
+    if (price <= 0) {
+      const existingOrdersSnap = await firestore
+        .collection("orders")
+        .where("userId", "==", userId)
+        .get();
+      const alreadyClaimedFree = existingOrdersSnap.docs.some((d) => {
+        const od = d.data() || {};
+        return od.status === "paid" && Number(od.amount ?? 0) <= 0;
+      });
+      if (alreadyClaimedFree) {
+        res.status(400).json({
+          error: "Free starter plan has already been claimed on your account. Please select a paid plan to continue.",
+        });
+        return;
+      }
+
+      const orderId = await nextId("orders");
+      const freePaymentId = `free_starter_${orderId}`;
+      const now = nowTs();
+      const orderData = {
+        id: orderId,
+        razorpayOrderId: null,
+        razorpayPaymentId: freePaymentId,
+        userId: userId,
+        userEmail: userEmail,
+        planId: planId,
+        planName: plan.name || "Free Starter Plan",
+        accessScope,
+        boardId: resolvedBoardId,
+        standardId: resolvedStandardId,
+        subjectId: resolvedSubjectId,
+        chapterId: resolvedChapterId,
+        amount: 0,
+        currency: "INR",
+        status: "paid",
+        gateway: "free_starter",
+        receipt: `free_${orderId}`,
+        paidAt: now,
+        createdAt: now,
+        updatedAt: now,
+      };
+      await firestore.collection("orders").doc(String(orderId)).set(orderData);
+      await activateUserPlanFromOrder(orderData, freePaymentId);
+
+      res.status(201).json({
+        id: null,
+        orderId,
+        amount: 0,
+        amountInPaise: 0,
+        currency: "INR",
+        isFreeActivation: true,
+        paid: true,
+        plan: {
+          id: plan.id,
+          name: plan.name,
+          accessScope: plan.accessScope || "all",
+          questionLimit: plan.questionLimit ?? null,
+          durationDays: plan.durationDays ?? null,
+        },
+      });
+      return;
+    }
+
     const config = await getPaymentConfig();
     if (!config.razorpayKeyId || !config.razorpayKeySecret) {
       res.status(500).json({ error: "Razorpay is not configured on the server" });
@@ -108,14 +388,6 @@ router.post(["/payments/order", "/payments/create-order"], async (req, res) => {
       key_id: config.razorpayKeyId,
       key_secret: config.razorpayKeySecret,
     });
-
-    let price = Number(plan.price || 0);
-    if (promoCode && plan.promoCode && String(promoCode).trim().toUpperCase() === String(plan.promoCode).trim().toUpperCase()) {
-      const discount = Number(plan.discountPercent || 0);
-      if (discount > 0 && discount <= 100) {
-        price = price - (price * discount / 100);
-      }
-    }
     
     const amountInPaise = Math.max(100, Math.round(price * 100)); // Force minimum 1 Rupee (100 paise)
     const receipt = `rcpt_${Date.now()}_${String(userId).slice(-4)}`;
@@ -124,9 +396,15 @@ router.post(["/payments/order", "/payments/create-order"], async (req, res) => {
       amount: amountInPaise,
       currency: "INR",
       receipt: receipt.slice(0, 40),
+      payment_capture: true,
       notes: {
         planId: String(planId),
         planName: plan.name || "Plan Subscription",
+        accessScope,
+        boardId: resolvedBoardId ? String(resolvedBoardId) : "",
+        standardId: resolvedStandardId ? String(resolvedStandardId) : "",
+        subjectId: resolvedSubjectId ? String(resolvedSubjectId) : "",
+        chapterId: resolvedChapterId ? String(resolvedChapterId) : "",
         userId: String(userId),
         userEmail: userEmail,
       },
@@ -141,6 +419,11 @@ router.post(["/payments/order", "/payments/create-order"], async (req, res) => {
       userEmail: userEmail,
       planId: planId,
       planName: plan.name || "Plan Subscription",
+      accessScope,
+      boardId: resolvedBoardId,
+      standardId: resolvedStandardId,
+      subjectId: resolvedSubjectId,
+      chapterId: resolvedChapterId,
       amount: price,
       currency: "INR",
       status: "created",
@@ -159,8 +442,9 @@ router.post(["/payments/order", "/payments/create-order"], async (req, res) => {
       plan: {
         id: plan.id,
         name: plan.name,
-        questionLimit: plan.questionLimit,
-        durationDays: plan.durationDays,
+        accessScope: plan.accessScope || "all",
+        questionLimit: plan.questionLimit ?? null,
+        durationDays: plan.durationDays ?? null,
       },
     });
   } catch (err: any) {
@@ -170,12 +454,17 @@ router.post(["/payments/order", "/payments/create-order"], async (req, res) => {
 });
 
 // ── POST /payments/verify — Verify Razorpay Payment & Activate Plan ───────────
-router.post("/payments/verify", async (req, res) => {
+router.post("/payments/verify", requireAuth, async (req, res) => {
   try {
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, email, studentEmail } = req.body;
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
     const user = (req as any).user;
-    const userEmail = user?.email || email || studentEmail || "";
-    const userId = user?.userId || user?.id || user?.uid || (userEmail ? userEmail.replace(/[^a-zA-Z0-9]/g, "_") : null);
+    const callerUserId = user?.userId || user?.id || user?.uid;
+    const callerEmail = String(user?.email || "").trim().toLowerCase();
+
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      res.status(400).json({ error: "Missing Razorpay payment verification parameters", success: false });
+      return;
+    }
 
     const config = await getPaymentConfig();
     if (!config.razorpayKeySecret) {
@@ -201,88 +490,104 @@ router.post("/payments/verify", async (req, res) => {
 
     const orderDoc = snap.docs[0];
     const orderData = docToObj(orderDoc) as any;
-    const now = nowTs();
 
-    // 1. Update order status to paid
-    await orderDoc.ref.update({
-      razorpayPaymentId: razorpay_payment_id,
-      razorpaySignature: razorpay_signature,
-      status: "paid",
-      paidAt: now,
-      updatedAt: now,
-    });
-
-    // 2. Fetch the plan details to activate subscription
-    const targetUserId = orderData.userId || userId;
-    const planId = orderData.planId;
-
-    if (planId && targetUserId) {
-      const planDoc = await firestore.collection("plans").doc(String(planId)).get();
-      const plan = docToObj(planDoc) as any;
-
-      let expireAt: any = null;
-      if (plan?.durationDays && Number(plan.durationDays) > 0) {
-        const expiryDate = new Date();
-        expiryDate.setDate(expiryDate.getDate() + Number(plan.durationDays));
-        expireAt = expiryDate.toISOString();
-      }
-
-      // Check if user already has a user_plans entry
-      const existingUserPlansSnap = await firestore
-        .collection("user_plans")
-        .where("userId", "==", targetUserId)
-        .limit(1)
-        .get();
-
-      if (!existingUserPlansSnap.empty) {
-        const upDoc = existingUserPlansSnap.docs[0];
-        await upDoc.ref.update({
-          planId: planId,
-          planName: plan?.name || "Plan Subscription",
-          questionLimit: plan?.questionLimit || 100,
-          isActive: true,
-          activatedAt: now,
-          expireAt: expireAt,
-          updatedAt: now,
-        });
-      } else {
-        const userPlanId = await nextId("user_plans");
-        await firestore.collection("user_plans").doc(String(userPlanId)).set({
-          id: userPlanId,
-          userId: targetUserId,
-          planId: planId,
-          planName: plan?.name || "Plan Subscription",
-          questionLimit: plan?.questionLimit || 100,
-          questionsUsed: 0,
-          isActive: true,
-          activatedAt: now,
-          expireAt: expireAt,
-          createdAt: now,
-          updatedAt: now,
-        });
-      }
-
-      // Also update user's profile if present in `users` collection
-      const userDocRef = firestore.collection("users").doc(String(targetUserId));
-      const userDocSnap = await userDocRef.get();
-      if (userDocSnap.exists) {
-        await userDocRef.update({
-          activePlanId: planId,
-          activePlanName: plan?.name || "Active Plan",
-          updatedAt: now,
-        });
-      }
+    if (
+      user?.role !== "admin" &&
+      user?.role !== "superadmin" &&
+      String(orderData.userId) !== String(callerUserId) &&
+      String(orderData.userEmail || "").toLowerCase() !== callerEmail
+    ) {
+      res.status(403).json({ error: "This payment order does not belong to your account", success: false });
+      return;
     }
+
+    if (orderData.status !== "paid") {
+      const now = nowTs();
+      await orderDoc.ref.update({
+        razorpayPaymentId: razorpay_payment_id,
+        razorpaySignature: razorpay_signature,
+        status: "paid",
+        paidAt: now,
+        updatedAt: now,
+      });
+
+      await activateUserPlanFromOrder(
+        {
+          ...orderData,
+          userId: orderData.userId || callerUserId,
+          userEmail: orderData.userEmail || callerEmail,
+        },
+        razorpay_payment_id,
+      );
+    }
+
+    const subscriptionStatus = await buildStudentSubscriptionStatus(
+      orderData.userId || callerUserId,
+      orderData.userEmail || callerEmail,
+    );
 
     res.json({
       success: true,
       message: "Payment verified successfully! Your subscription has been activated.",
       paymentId: razorpay_payment_id,
       orderId: razorpay_order_id,
+      subscriptionStatus,
     });
   } catch (err: any) {
     req.log?.error?.({ err }, "Verify payment error");
     res.status(500).json({ error: err?.message || "Failed to verify payment", success: false });
+  }
+});
+
+// ── POST /payments/check-order — Poll / Reconcile Pending Razorpay Order ──
+router.post("/payments/check-order", requireAuth, async (req, res) => {
+  try {
+    const { orderId } = req.body as { orderId?: string };
+    const user = (req as any).user;
+    const callerUserId = user?.userId || user?.id || user?.uid;
+    const callerEmail = String(user?.email || "").trim().toLowerCase();
+
+    if (!orderId) {
+      res.status(400).json({ error: "orderId is required", paid: false });
+      return;
+    }
+
+    const snap = await firestore.collection("orders").where("razorpayOrderId", "==", orderId).limit(1).get();
+    if (snap.empty) {
+      res.status(404).json({ error: "Order not found", paid: false });
+      return;
+    }
+
+    const orderDoc = snap.docs[0];
+    const orderData = docToObj(orderDoc) as any;
+
+    if (
+      user?.role !== "admin" &&
+      user?.role !== "superadmin" &&
+      String(orderData.userId) !== String(callerUserId) &&
+      String(orderData.userEmail || "").toLowerCase() !== callerEmail
+    ) {
+      res.status(403).json({ error: "Unauthorized order check", paid: false });
+      return;
+    }
+
+    const rec = await reconcileOrderWithRazorpay(orderDoc, orderData);
+    const subscriptionStatus = await buildStudentSubscriptionStatus(
+      orderData.userId || callerUserId,
+      orderData.userEmail || callerEmail,
+    );
+
+    res.json({
+      paid: rec.paid || subscriptionStatus.hasActivePlan,
+      failed: rec.failed,
+      failureReason: rec.failureReason,
+      paymentId: rec.paymentId,
+      orderId,
+      subscriptionStatus,
+    });
+  } catch (err: any) {
+    req.log?.error?.({ err }, "Check order status error");
+    res.status(500).json({ error: err?.message || "Failed to check order status", paid: false });
   }
 });
 
@@ -296,100 +601,46 @@ router.get(["/payments/status", "/payments/my-subscription", "/payments/subscrip
     // Allow admins to inspect a specific student's subscription via ?userId=
     const queryUserId = req.query["userId"] ? Number(req.query["userId"]) : null;
     const targetUserId = (role === "admin" || role === "superadmin") && queryUserId ? queryUserId : callerId;
+    const targetEmail = (role === "admin" || role === "superadmin") && queryUserId ? null : (user?.email || null);
 
     if (!targetUserId) {
       res.status(400).json({ error: "User ID not identified", hasActivePlan: false });
       return;
     }
 
-    // 1. Check user_plans collection
-    const upSnap = await firestore.collection("user_plans").where("userId", "==", targetUserId).limit(1).get();
-    let userPlan: any = null;
-    if (!upSnap.empty) {
-      userPlan = docToObj(upSnap.docs[0]);
-    }
-
-    // 2. Check most recent paid order
-    const ordersSnap = await firestore
+    // Auto-reconcile any recent pending ("created") orders in case UPI QR / popup callback stayed pending
+    const pendingSnap = await firestore
       .collection("orders")
       .where("userId", "==", targetUserId)
-      .where("status", "==", "paid")
-      .get();
+      .where("status", "==", "created")
+      .get()
+      .catch(() => null);
+    if (pendingSnap && !pendingSnap.empty) {
+      const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+      const recentPending = pendingSnap.docs
+        .map((d) => ({ doc: d, data: docToObj(d) as any }))
+        .filter((item) => {
+          const ts = item.data?.createdAt?._seconds
+            ? item.data.createdAt._seconds * 1000
+            : new Date(item.data?.createdAt || 0).getTime();
+          return ts >= cutoffMs;
+        })
+        .sort((a, b) => {
+          const ta = a.data?.createdAt?._seconds ? a.data.createdAt._seconds * 1000 : 0;
+          const tb = b.data?.createdAt?._seconds ? b.data.createdAt._seconds * 1000 : 0;
+          return tb - ta;
+        })
+        .slice(0, 2);
 
-    const paidOrders = ordersSnap.docs
-      .map((d) => ({ id: d.id, ...docToObj(d) }))
-      .sort((a: any, b: any) => {
-        const timeA = a.paidAt?._seconds ? a.paidAt._seconds * 1000 : new Date(a.paidAt || a.createdAt || 0).getTime();
-        const timeB = b.paidAt?._seconds ? b.paidAt._seconds * 1000 : new Date(b.paidAt || b.createdAt || 0).getTime();
-        return timeB - timeA;
-      });
-
-    const lastPaidOrder: any = paidOrders[0] || null;
-
-    // 3. Determine active status and expiry
-    let hasActivePlan = false;
-    let isExpired = false;
-    let daysRemaining = 0;
-    let expireAtDate: Date | null = null;
-
-    if (userPlan && userPlan.isActive) {
-      if (userPlan.expireAt) {
-        expireAtDate = new Date(userPlan.expireAt);
-        const now = new Date();
-        if (expireAtDate < now) {
-          isExpired = true;
-          hasActivePlan = false;
-          daysRemaining = 0;
-        } else {
-          isExpired = false;
-          hasActivePlan = true;
-          daysRemaining = Math.max(0, Math.ceil((expireAtDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24)));
-        }
-      } else {
-        // Lifetime / non-expiring
-        hasActivePlan = true;
-        isExpired = false;
-        daysRemaining = 9999;
+      for (const item of recentPending) {
+        await reconcileOrderWithRazorpay(item.doc, item.data);
       }
-    } else if (lastPaidOrder) {
-      // Fallback: order was paid but user_plan not created
-      hasActivePlan = true;
-      isExpired = false;
-      daysRemaining = 30;
     }
 
-    const questionLimit = Number(userPlan?.questionLimit || lastPaidOrder?.plan?.questionLimit || 100);
-    const questionsUsed = Number(userPlan?.questionsUsed || 0);
-    const questionsRemaining = Math.max(0, questionLimit - questionsUsed);
-
-    res.json({
-      hasActivePlan,
-      isPurchaseDone: Boolean(lastPaidOrder || (userPlan && userPlan.isActive)),
-      isExpired,
-      daysRemaining,
-      subscription: userPlan || lastPaidOrder ? {
-        planId: userPlan?.planId || lastPaidOrder?.planId || null,
-        planName: userPlan?.planName || lastPaidOrder?.planName || "Active Subscription",
-        questionLimit,
-        questionsUsed,
-        questionsRemaining,
-        isActive: hasActivePlan,
-        isExpired,
-        daysRemaining,
-        activatedAt: userPlan?.activatedAt || lastPaidOrder?.paidAt || null,
-        expireAt: userPlan?.expireAt || null,
-      } : null,
-      lastOrder: lastPaidOrder ? {
-        orderId: lastPaidOrder.razorpayOrderId || lastPaidOrder.id,
-        paymentId: lastPaidOrder.razorpayPaymentId || null,
-        amount: lastPaidOrder.amount,
-        currency: lastPaidOrder.currency || "INR",
-        status: lastPaidOrder.status,
-        planName: lastPaidOrder.planName,
-        paidAt: lastPaidOrder.paidAt || lastPaidOrder.createdAt,
-      } : null,
-      totalPaidOrders: paidOrders.length,
-    });
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    const statusPayload = await buildStudentSubscriptionStatus(targetUserId, targetEmail);
+    res.json(statusPayload);
   } catch (err: any) {
     req.log?.error?.({ err }, "Fetch subscription status error");
     res.status(500).json({ error: err?.message || "Failed to check subscription status", hasActivePlan: false });
@@ -426,6 +677,53 @@ router.get("/payments/history", requireAuth, async (req, res) => {
   }
 });
 
+// ── GET /payments/razorpay-recent — Admin inspection of recent Razorpay payments ──
+router.get("/payments/razorpay-recent", requireAuth, async (req, res) => {
+  try {
+    const user = (req as any).user;
+    if (user?.role !== "admin" && user?.role !== "superadmin") {
+      res.status(403).json({ error: "Admin access required" });
+      return;
+    }
+    const razorpay = await getRazorpay();
+    if (!razorpay) {
+      res.status(500).json({ error: "Razorpay not configured" });
+      return;
+    }
+    const recentPayments: any = await razorpay.payments.all({ count: 10 });
+    const recentOrders: any = await razorpay.orders.all({ count: 10 });
+    res.json({
+      payments: (recentPayments?.items || []).map((p: any) => ({
+        id: p.id,
+        order_id: p.order_id,
+        amount: p.amount,
+        currency: p.currency,
+        status: p.status,
+        method: p.method,
+        captured: p.captured,
+        email: p.email,
+        contact: p.contact,
+        error_code: p.error_code,
+        error_description: p.error_description,
+        error_reason: p.error_reason,
+        created_at: p.created_at ? new Date(p.created_at * 1000).toISOString() : null,
+      })),
+      orders: (recentOrders?.items || []).map((o: any) => ({
+        id: o.id,
+        amount: o.amount,
+        amount_paid: o.amount_paid,
+        amount_due: o.amount_due,
+        status: o.status,
+        attempts: o.attempts,
+        notes: o.notes,
+        created_at: o.created_at ? new Date(o.created_at * 1000).toISOString() : null,
+      })),
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to fetch Razorpay recent logs" });
+  }
+});
+
 // ── POST /payments/webhook — Razorpay Webhook Handler ─────────────────────────
 router.post("/payments/webhook", async (req, res) => {
   try {
@@ -457,12 +755,14 @@ router.post("/payments/webhook", async (req, res) => {
           const orderData = docToObj(orderDoc) as any;
           if (orderData.status !== "paid") {
             const now = nowTs();
+            const paymentId = paymentEntity?.id || "webhook_captured";
             await orderDoc.ref.update({
               status: "paid",
-              razorpayPaymentId: paymentEntity?.id || "webhook_captured",
+              razorpayPaymentId: paymentId,
               paidAt: now,
               updatedAt: now,
             });
+            await activateUserPlanFromOrder(orderData, paymentId);
           }
         }
       }

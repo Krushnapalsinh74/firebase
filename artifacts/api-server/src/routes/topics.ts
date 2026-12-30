@@ -8,13 +8,18 @@ const router = Router();
 router.get("/topics", requireAuth, async (req, res) => {
   try {
     const { chapterId, search, page = "1", limit = "20" } = req.query as Record<string, string>;
-    const pageNum = Math.max(1, parseInt(page));
-    const limitNum = Math.min(100, parseInt(limit));
+    const pageNum = Math.max(1, parseInt(page) || 1);
+    const limitNum = Math.min(200, Math.max(1, parseInt(limit) || 20));
 
     let query: FirebaseFirestore.Query = firestore.collection("topics");
     if (chapterId) { const n = parseInt(chapterId); query = query.where("chapterId", "==", isNaN(n) ? chapterId : n); }
     let topics = snapshotToArr(await query.get()) as any[];
-    topics.sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""));
+    topics.sort((a, b) => {
+      const oa = typeof a.orderIndex === "number" ? a.orderIndex : Number.MAX_SAFE_INTEGER;
+      const ob = typeof b.orderIndex === "number" ? b.orderIndex : Number.MAX_SAFE_INTEGER;
+      if (oa !== ob) return oa - ob;
+      return (a.name ?? "").localeCompare(b.name ?? "");
+    });
     if (search) {
       const q = search.toLowerCase();
       topics = topics.filter((t) => t.name.toLowerCase().includes(q));
@@ -41,13 +46,24 @@ router.get("/topics", requireAuth, async (req, res) => {
 
 router.post("/topics", requireAuth, async (req, res) => {
   try {
-    const { name, description, chapterId, isActive = true } = req.body;
+    const { name, description, chapterId, isActive = true, orderIndex } = req.body;
     // Fetch chapterName for denormalization (used by pipeline.ts)
     const chapterDoc = chapterId ? await firestore.collection("chapters").doc(String(chapterId)).get() : null;
     const chapterName = chapterDoc?.exists ? chapterDoc.data()?.name ?? null : null;
+    let resolvedOrderIndex = typeof orderIndex === "number" ? orderIndex : parseInt(String(orderIndex ?? ""), 10);
+    if (isNaN(resolvedOrderIndex) || resolvedOrderIndex < 0) {
+      const cNum = Number(chapterId);
+      const existingSnap = chapterId
+        ? await firestore.collection("topics").where("chapterId", "==", isNaN(cNum) ? chapterId : cNum).get()
+        : null;
+      const maxOrder = existingSnap
+        ? existingSnap.docs.reduce((mx, d) => Math.max(mx, typeof d.data()?.orderIndex === "number" ? d.data().orderIndex : 0), 0)
+        : 0;
+      resolvedOrderIndex = maxOrder > 0 ? maxOrder + 1 : (existingSnap?.size ?? 0) + 1;
+    }
     const id = await nextId("topics");
     const now = nowTs();
-    const data = { id, name, description: description ?? null, chapterId, chapterName, isActive, createdAt: now, updatedAt: now };
+    const data = { id, name, description: description ?? null, chapterId, chapterName, orderIndex: resolvedOrderIndex, isActive, createdAt: now, updatedAt: now };
     await firestore.collection("topics").doc(String(id)).set(data);
     res.status(201).json({ ...data, createdAt: now.toDate().toISOString(), updatedAt: now.toDate().toISOString(), questionsCount: 0 });
   } catch (err) {
@@ -59,18 +75,45 @@ router.post("/topics", requireAuth, async (req, res) => {
 router.patch("/topics/:id", requireAuth, async (req, res) => {
   try {
     const id = parseInt(req.params["id"] as string);
-    const { name, description, isActive } = req.body;
+    const { name, description, isActive, orderIndex } = req.body;
     const ref = firestore.collection("topics").doc(String(id));
     if (!(await ref.get()).exists) { res.status(404).json({ error: "Topic not found" }); return; }
     const updates: Record<string, unknown> = { updatedAt: nowTs() };
     if (name !== undefined) updates["name"] = name;
     if (description !== undefined) updates["description"] = description;
     if (isActive !== undefined) updates["isActive"] = isActive;
+    if (orderIndex !== undefined && !isNaN(Number(orderIndex))) updates["orderIndex"] = Number(orderIndex);
     await ref.update(updates);
     const t = docToObj(await ref.get())!;
     res.json({ ...t, questionsCount: 0 });
   } catch (err) {
     req.log.error({ err }, "Update topic error");
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// Batch-update topic order numbers
+router.post("/topics/reorder", requireAuth, async (req, res) => {
+  try {
+    const { items } = req.body as { items: Array<{ id: number | string; orderIndex: number }> };
+    if (!Array.isArray(items) || items.length === 0) {
+      res.status(400).json({ error: "items array is required" });
+      return;
+    }
+    const now = nowTs();
+    const batch = firestore.batch();
+    let updatedCount = 0;
+    for (const item of items) {
+      const orderNum = Number(item.orderIndex);
+      if (item.id === undefined || isNaN(orderNum)) continue;
+      const ref = firestore.collection("topics").doc(String(item.id));
+      batch.update(ref, { orderIndex: orderNum, updatedAt: now });
+      updatedCount++;
+    }
+    await batch.commit();
+    res.json({ success: true, updated: updatedCount });
+  } catch (err) {
+    req.log.error({ err }, "Reorder topics error");
     res.status(500).json({ error: "Internal server error" });
   }
 });
@@ -122,10 +165,12 @@ router.post("/topics/ai-generate", requireAuth, async (req, res) => {
 
     const cIdNum = Number(chapterId);
     const existingSnap = await firestore.collection("topics").where("chapterId", "==", isNaN(cIdNum) ? chapterId : cIdNum).get();
-    const existingNames = existingSnap.docs.map((d) => d.data().name).join(", ") || "none";
+    const existingDocs = existingSnap.docs.map((d) => d.data() as any);
+    const existingNames = existingDocs.map((d) => d.name).filter(Boolean).join(", ") || "none";
+    const maxOrderIndex = existingDocs.reduce((mx, d) => Math.max(mx, typeof d.orderIndex === "number" ? d.orderIndex : 0), 0);
 
     const systemPrompt = `You are an expert curriculum specialist for ${board?.name ?? "Indian"} board, ${standard?.name ?? ""}, ${subject?.name ?? ""}.
-Generate curriculum-aligned topic names with clear learning objectives. Output must be a valid JSON object.`;
+Generate curriculum-aligned topic names with clear learning objectives in proper sequence. Output must be a valid JSON object.`;
 
     const userPrompt = `List ALL the real topics that are covered in the chapter: "${chapter.name}" (Subject: ${subject?.name ?? ""}, Board: ${board?.name ?? ""}, ${standard?.name ?? ""}).
 
@@ -135,7 +180,7 @@ Requirements:
 - Generate exactly as many topics as this chapter genuinely has in the real curriculum — no more, no less
 - Each topic should represent one clearly bounded learning concept from the actual syllabus
 - Cover the full breadth of the chapter systematically
-- Order from foundational to advanced
+- Order from foundational to advanced, numbering "orderIndex" sequentially starting from ${maxOrderIndex + 1}
 - Include both conceptual and application topics
 - Do NOT pad with extra topics — only include topics that truly belong to this chapter
 
@@ -143,6 +188,7 @@ Return a JSON object containing a "topics" array:
 {
   "topics": [
     {
+      "orderIndex": ${maxOrderIndex + 1},
       "name": "Topic name (concise, curriculum-standard phrasing)",
       "description": "One sentence: what students will learn in this topic"
     }
@@ -159,7 +205,8 @@ Return a JSON object containing a "topics" array:
         userPrompt,
         0.5,
         3000,
-        false
+        false,
+        provider.baseUrl
       );
       raw = aiResult.content;
     } catch (aiErr: any) {
@@ -194,8 +241,9 @@ Return a JSON object containing a "topics" array:
     // Sanitize and ensure format
     const sanitizedTopics = (Array.isArray(topics) ? topics : [])
       .filter((t) => t && (t.name || typeof t === "string"))
-      .map((t: any) => ({
+      .map((t: any, idx: number) => ({
         name: typeof t === "string" ? t : String(t.name || "").trim(),
+        orderIndex: typeof t?.orderIndex === "number" && t.orderIndex > 0 ? t.orderIndex : maxOrderIndex + idx + 1,
         description: typeof t === "string" ? "" : String(t.description || "").trim(),
       }))
       .filter((t) => t.name.length > 0);
@@ -217,7 +265,7 @@ router.post("/topics/bulk", requireAuth, async (req, res) => {
   try {
     const { topics, chapterId } = req.body as {
       chapterId: number;
-      topics: Array<{ name: string; description: string }>;
+      topics: Array<{ name: string; description: string; orderIndex?: number }>;
     };
 
     if (!chapterId || !Array.isArray(topics) || topics.length === 0) {
@@ -228,6 +276,10 @@ router.post("/topics/bulk", requireAuth, async (req, res) => {
     const chapterDoc = await firestore.collection("chapters").doc(String(chapterId)).get();
     const chapterName = chapterDoc.exists ? chapterDoc.data()?.name ?? null : null;
 
+    const cNum = Number(chapterId);
+    const existingSnap = await firestore.collection("topics").where("chapterId", "==", isNaN(cNum) ? chapterId : cNum).get();
+    const maxOrder = existingSnap.docs.reduce((mx, d) => Math.max(mx, typeof d.data()?.orderIndex === "number" ? d.data().orderIndex : 0), 0);
+
     const ids = await nextNIds("topics", topics.length);
     const now = nowTs();
     const batch = firestore.batch();
@@ -235,7 +287,8 @@ router.post("/topics/bulk", requireAuth, async (req, res) => {
 
     topics.forEach((t, i) => {
       const id = ids[i]!;
-      const data = { id, name: t.name, description: t.description ?? null, chapterId, chapterName, isActive: true, createdAt: now, updatedAt: now };
+      const ord = typeof t.orderIndex === "number" && !isNaN(t.orderIndex) ? t.orderIndex : maxOrder + i + 1;
+      const data = { id, name: t.name, description: t.description ?? null, orderIndex: ord, chapterId, chapterName, isActive: true, createdAt: now, updatedAt: now };
       batch.set(firestore.collection("topics").doc(String(id)), data);
       inserted.push({ ...data, createdAt: now.toDate().toISOString(), updatedAt: now.toDate().toISOString() });
     });

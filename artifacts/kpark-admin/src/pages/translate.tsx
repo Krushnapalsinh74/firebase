@@ -164,7 +164,10 @@ export default function TranslatePage() {
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({ questionId: id, targetLanguage: targetLang }),
         });
-        if (!res.ok) throw new Error('Translation failed');
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error((errBody as any).details || (errBody as any).error || 'Translation failed');
+        }
         currentSuccess++;
       } catch (err) {
         console.error(err);
@@ -398,7 +401,34 @@ export default function TranslatePage() {
           {data.data.map((q: any) => {
             const isSelected = selectedIds.has(q.id);
             const translationCount = q.translations ? Object.keys(q.translations).length : 0;
-            const hasTargetLang = q.translations && !!q.translations[targetLang];
+            const targetTrans = q.translations?.[targetLang];
+            const hasTargetLang = !!targetTrans;
+
+            const formatOptionsText = (opts: any): string[] => {
+              if (!opts) return [];
+              let parsed = opts;
+              if (typeof parsed === 'string') {
+                const t = parsed.trim();
+                if ((t.startsWith('[') && t.endsWith(']')) || (t.startsWith('{') && t.endsWith('}'))) {
+                  try { parsed = JSON.parse(t); } catch {}
+                }
+              }
+              if (Array.isArray(parsed)) {
+                return parsed.map((item: any) =>
+                  typeof item === 'object' && item !== null
+                    ? `${item.id ? `${item.id}. ` : ''}${item.text || item.value || ''}`.trim()
+                    : String(item ?? '').trim()
+                ).filter(Boolean);
+              }
+              if (parsed && typeof parsed === 'object') {
+                return Object.entries(parsed).map(([k, v]) => `${k}. ${v}`);
+              }
+              return String(parsed).split('\n').map((s: string) => s.trim()).filter(Boolean);
+            };
+            const displayedQuestion = targetTrans?.question || q.question;
+            const displayedOptions = formatOptionsText(targetTrans?.options ?? q.options);
+            const displayedAnswer = targetTrans?.correctAnswer || q.correctAnswer;
+            const displayedExplanation = targetTrans?.explanation || q.explanation;
             
             return (
               <div
@@ -422,9 +452,30 @@ export default function TranslatePage() {
                       {q.subjectName} • {q.chapterName}
                     </span>
                   </div>
-                  <span className="font-medium text-base line-clamp-2 block">
-                    <MathText>{q.question}</MathText>
+                  <span className="font-medium text-base block">
+                    <MathText>{displayedQuestion}</MathText>
                   </span>
+                  {hasTargetLang && (
+                    <div className="mt-1 space-y-2 text-xs bg-muted/30 p-3 rounded-md border border-border/50">
+                      {displayedOptions.length > 0 && (
+                        <div className="space-y-1">
+                          {displayedOptions.map((opt, idx) => (
+                            <div key={idx} className="text-foreground"><MathText>{opt}</MathText></div>
+                          ))}
+                        </div>
+                      )}
+                      {displayedAnswer && (
+                        <div className="text-primary font-medium">
+                          Answer: <MathText>{String(displayedAnswer)}</MathText>
+                        </div>
+                      )}
+                      {displayedExplanation && (
+                        <div className="text-muted-foreground">
+                          <MathText block>{String(displayedExplanation)}</MathText>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   
                   <div className="flex items-center gap-3 mt-1 pt-2 border-t border-border/50">
                     <div className="text-xs text-muted-foreground flex items-center gap-1">

@@ -28,8 +28,8 @@ app.use(
   }),
 );
 app.use(cors());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: "25mb" }));
+app.use(express.urlencoded({ extended: true, limit: "25mb" }));
 
 app.use("/api", router);
 
@@ -37,6 +37,18 @@ app.use("/api", router);
 const frontendDist = path.resolve(process.cwd(), "../kpark-admin/dist/public");
 if (existsSync(frontendDist)) {
   app.use(express.static(frontendDist));
+  app.get("/student/{*path}", (_req, res) => {
+    res.sendFile(path.join(frontendDist, "student", "index.html"));
+  });
+  app.get("/student", (_req, res) => {
+    res.sendFile(path.join(frontendDist, "student", "index.html"));
+  });
+  app.get("/kparkadmin/{*path}", (_req, res) => {
+    res.sendFile(path.join(frontendDist, "kparkadmin", "index.html"));
+  });
+  app.get("/kparkadmin", (_req, res) => {
+    res.sendFile(path.join(frontendDist, "kparkadmin", "index.html"));
+  });
   // Fall through to index.html for SPA client-side routing
   app.get("/{*path}", (_req, res) => {
     res.sendFile(path.join(frontendDist, "index.html"));

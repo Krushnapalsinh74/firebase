@@ -1,0 +1,49 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    --font-serif: "Merriweather", Georgia, serif;
+  }
+
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #f4eee5;
+    color: #3d2d27;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+.font-serif-display {
+  font-family: var(--font-serif);
+}
+
+.palette-scroll::-webkit-scrollbar {
+  height: 5px;
+}
+.palette-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.palette-scroll::-webkit-scrollbar-thumb {
+  background: rgba(139, 120, 109, 0.35);
+  border-radius: 999px;
+}
+.palette-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(139, 120, 109, 0.55);
+}
+
+@keyframes floatUp {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-float-up {
+  animation: floatUp 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}

@@ -6,9 +6,29 @@ const router = Router();
 
 router.get("/plans", async (req, res) => {
   try {
-    const { subjectId } = req.query as Record<string, string>;
-    const snap = await firestore.collection("plans").get();
-    let plans = snapshotToArr(snap);
+    const { subjectId, boardId, standardId, strict } = req.query as Record<string, string>;
+    const [snap, bSnap, stSnap, subSnap, chSnap] = await Promise.all([
+      firestore.collection("plans").get(),
+      firestore.collection("boards").get(),
+      firestore.collection("standards").get(),
+      firestore.collection("subjects").get(),
+      firestore.collection("chapters").get(),
+    ]);
+    let plans = snapshotToArr(snap) as any[];
+
+    const toNameMap = (s: FirebaseFirestore.QuerySnapshot) => {
+      const m = new Map<string, string>();
+      s.docs.forEach((d: any) => {
+        const data = d.data();
+        const key = String(data?.id ?? d.id);
+        if (data?.name) m.set(key, String(data.name));
+      });
+      return m;
+    };
+    const boardNames = toNameMap(bSnap);
+    const stdNames = toNameMap(stSnap);
+    const subNames = toNameMap(subSnap);
+    const chapNames = toNameMap(chSnap);
 
     // If no plans exist yet in the database, seed standard admin plans so real plans are immediately available
     if (plans.length === 0) {
@@ -67,17 +87,27 @@ router.get("/plans", async (req, res) => {
       plans = defaultAdminPlans;
     }
 
-    if (subjectId) {
-      const sId = String(subjectId);
-      plans = plans.filter(
-        (p: any) =>
-          p.isActive !== false &&
-          (p.accessScope === "all" ||
-            !p.subjectId ||
-            String(p.subjectId) === sId)
-      );
-    } else {
-      plans = plans.filter((p: any) => p.isActive !== false);
+    plans = plans
+      .filter((p: any) => p.isActive !== false)
+      .map((p: any) => ({
+        ...p,
+        accessScope: p.accessScope || "all",
+        boardName: p.boardId ? boardNames.get(String(p.boardId)) ?? null : null,
+        standardName: p.standardId ? stdNames.get(String(p.standardId)) ?? null : null,
+        subjectName: p.subjectId ? subNames.get(String(p.subjectId)) ?? null : null,
+        chapterName: p.chapterId ? chapNames.get(String(p.chapterId)) ?? null : null,
+      }));
+
+    if (strict === "1") {
+      if (boardId) {
+        plans = plans.filter((p: any) => p.accessScope === "all" || !p.boardId || String(p.boardId) === String(boardId));
+      }
+      if (standardId) {
+        plans = plans.filter((p: any) => p.accessScope === "all" || !p.standardId || String(p.standardId) === String(standardId));
+      }
+      if (subjectId) {
+        plans = plans.filter((p: any) => p.accessScope === "all" || !p.subjectId || String(p.subjectId) === String(subjectId));
+      }
     }
 
     plans.sort((a: any, b: any) => Number(a.price || 0) - Number(b.price || 0));
@@ -93,22 +123,23 @@ router.post("/plans", requireAuth, async (req, res) => {
   try {
     const id = await nextId("plans");
     const now = nowTs();
-    const data = { 
-      id, 
+    const data = {
+      id,
       name: req.body.name,
       price: req.body.price,
       questionLimit: req.body.questionLimit,
       accessScope: req.body.accessScope || "all",
       durationDays: req.body.durationDays || null,
-      boardId: req.body.boardId ?? null, 
-      standardId: req.body.standardId ?? null, 
-      subjectId: req.body.subjectId ?? null, 
-      chapterId: req.body.chapterId ?? null, 
+      boardId: req.body.boardId ?? null,
+      standardId: req.body.standardId ?? null,
+      subjectId: req.body.subjectId ?? null,
+      chapterId: req.body.chapterId ?? null,
       promoCode: req.body.promoCode ?? null,
       discountPercent: req.body.discountPercent ?? null,
-      isActive: req.body.isActive ?? true, 
-      createdAt: now, 
-      updatedAt: now 
+      aiTutorEnabled: req.body.aiTutorEnabled ?? true,
+      isActive: req.body.isActive ?? true,
+      createdAt: now,
+      updatedAt: now
     };
     await firestore.collection("plans").doc(String(id)).set(data);
     res.status(201).json({ ...data, createdAt: now.toDate().toISOString(), updatedAt: now.toDate().toISOString() });
@@ -134,11 +165,11 @@ router.get("/plans/:id", requireAuth, async (req, res) => {
 router.patch("/plans/:id", requireAuth, async (req, res) => {
   try {
     const id = parseInt(req.params["id"] as string);
-    
+
     const ref = firestore.collection("plans").doc(String(id));
     const existing = await ref.get();
     if (!existing.exists) { res.status(404).json({ error: "Plan not found" }); return; }
-    
+
     const updates: Record<string, unknown> = { updatedAt: nowTs() };
     if (req.body.name !== undefined) updates.name = req.body.name;
     if (req.body.price !== undefined) updates.price = req.body.price;
@@ -152,7 +183,8 @@ router.patch("/plans/:id", requireAuth, async (req, res) => {
     if (req.body.isActive !== undefined) updates.isActive = req.body.isActive;
     if (req.body.promoCode !== undefined) updates.promoCode = req.body.promoCode;
     if (req.body.discountPercent !== undefined) updates.discountPercent = req.body.discountPercent;
-    
+    if (req.body.aiTutorEnabled !== undefined) updates.aiTutorEnabled = Boolean(req.body.aiTutorEnabled);
+
     await ref.update(updates);
     const updated = docToObj(await ref.get())!;
     res.json(updated);

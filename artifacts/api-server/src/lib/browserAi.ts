@@ -187,7 +187,7 @@ class CDPClient {
 /**
  * Automates prompt execution in Gemini Web (gemini.google.com).
  */
-async function runGeminiWeb(prompt: string, onStatus?: (msg: string) => void, cdpBaseUrl?: string): Promise<string> {
+async function runGeminiWeb(prompt: string, onStatus?: (msg: string) => void, cdpBaseUrl?: string, timeoutMs = 10 * 60 * 1000): Promise<string> {
   const GEMINI_URL = "https://gemini.google.com/app";
   onStatus?.("Opening Gemini Web in browser...");
 
@@ -224,37 +224,62 @@ async function runGeminiWeb(prompt: string, onStatus?: (msg: string) => void, cd
       throw new Error("Could not find Gemini prompt box. Please make sure you are signed into Gemini in the opened browser window.");
     }
 
-    // Count existing responses before sending
-    const initialResponsesCount = await client.evaluate<number>(`
-      document.querySelectorAll('.model-response-text, message-content, response-container, [class*="response-container"]').length
-    `) || 0;
+    // Record existing assistant responses before sending so we never return a stale turn
+    const initialSnap = await client.evaluate<{ count: number; lastText: string }>(`
+      (() => {
+        const items = document.querySelectorAll('model-response, .model-response-text, message-content');
+        const last = items.length > 0 ? items[items.length - 1] : null;
+        return {
+          count: items.length,
+          lastText: last ? (last.innerText || '').trim() : '',
+        };
+      })()
+    `) || { count: 0, lastText: "" };
 
     onStatus?.("Inputting prompt into Gemini...");
 
-    // Focus editor and clear previous text
-    await client.evaluate(`
+    // Focus editor, clear previous text, and insert multiline prompt atomically without raw Enter events
+    const inserted = await client.evaluate<boolean>(`
       (() => {
         const el = document.querySelector('.ql-editor, rich-textarea [contenteditable="true"], [contenteditable="true"], textarea');
-        if (el) {
-          el.focus();
-          document.execCommand('selectAll', false, null);
-          document.execCommand('delete', false, null);
+        if (!el) return false;
+        el.focus();
+        if (el.tagName && el.tagName.toLowerCase() === 'textarea') {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+          if (setter) setter.call(el, ${JSON.stringify(prompt)});
+          else el.value = ${JSON.stringify(prompt)};
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
         }
+        document.execCommand('selectAll', false, null);
+        document.execCommand('delete', false, null);
+        const escaped = ${JSON.stringify(prompt)}
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/\\r?\\n/g, '<br>');
+        const ok = document.execCommand('insertHTML', false, escaped);
+        if (!ok || !(el.innerText || '').trim()) {
+          el.innerHTML = '<p>' + escaped + '</p>';
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return (el.innerText || '').trim().length > 0;
       })()
     `);
 
-    await new Promise((r) => setTimeout(r, 200));
-
-    // Native CDP multiline text insertion
-    await client.send("Input.insertText", { text: prompt });
+    if (!inserted) {
+      await client.send("Input.insertText", { text: prompt.replace(/\r?\n+/g, " ") });
+    }
 
     await new Promise((r) => setTimeout(r, 600));
 
     onStatus?.("Submitting prompt...");
-    // Try clicking send button
+    // Try clicking genuine send/submit button (never arbitrary mat-icon buttons)
     const clicked = await client.evaluate<boolean>(`
       (() => {
-        const btn = document.querySelector('button[aria-label*="Send"], button.send-button, [data-test-id="send-button"], button[aria-label*="Submit"], button:has(mat-icon)');
+        const btn = document.querySelector('button[aria-label*="Send" i], button.send-button, [data-test-id="send-button"], button[aria-label*="Submit" i]');
         if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
           btn.click();
           return true;
@@ -263,34 +288,38 @@ async function runGeminiWeb(prompt: string, onStatus?: (msg: string) => void, cd
       })()
     `);
 
-    // Also dispatch Enter keystrokes
-    await client.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
-    await client.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    if (!clicked) {
+      await client.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+      await client.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    }
 
-    onStatus?.("Waiting for Gemini response to finish generating (no timeout for up to 1 hour)...");
+    const maxWaitMs = Math.max(60_000, timeoutMs);
+    onStatus?.(`Waiting for Gemini response to finish generating (up to ${Math.round(maxWaitMs / 60000)} min)...`);
     let lastContent = "";
     let stableCount = 0;
+    let sawStreaming = false;
+    let hasNewResponse = false;
+    const waitStartedAt = Date.now();
 
-    // Wait up to 1 hour (2400 iterations * 1500ms = 3600s)
-    for (let i = 0; i < 2400; i++) {
+    while (Date.now() - waitStartedAt < maxWaitMs) {
       await new Promise((r) => setTimeout(r, 1500));
 
       const status = await client.evaluate<{ count: number; text: string; isStreaming: boolean }>(`
         (() => {
-          const items = document.querySelectorAll('.model-response-text, message-content, response-container, [class*="response-container"]');
-          const stopBtn = document.querySelector('button[aria-label*="Stop"]');
+          const items = document.querySelectorAll('model-response, .model-response-text, message-content');
+          const stopBtn = document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Cancel" i]');
           
           let latestText = '';
           if (items.length > 0) {
             const lastItem = items[items.length - 1];
-            latestText = (lastItem ? lastItem.innerText : '').trim();
-          }
-
-          // Fallback: search for JSON in body
-          if (!latestText || latestText.length < 10) {
-            const full = document.body.innerText || '';
-            const match = full.match(/\\{[\\s\\S]*"chapters"[\\s\\S]*\\}/);
-            if (match) latestText = match[0];
+            if (lastItem) {
+              const codeBlocks = Array.from(lastItem.querySelectorAll('pre code, code-block code'));
+              const jsonBlock = [...codeBlocks].reverse().find((el) => {
+                const t = (el.textContent || '').trim();
+                return (t.startsWith('{') || t.startsWith('[')) && t.length > 20;
+              });
+              latestText = (jsonBlock ? (jsonBlock.textContent || '') : (lastItem.innerText || '')).trim();
+            }
           }
 
           return {
@@ -301,10 +330,20 @@ async function runGeminiWeb(prompt: string, onStatus?: (msg: string) => void, cd
         })()
       `);
 
-      if (status && status.text && status.text.length > 10) {
+      if (status?.isStreaming) sawStreaming = true;
+      if (
+        status &&
+        (status.count > initialSnap.count ||
+          sawStreaming ||
+          (status.text.length > 10 && status.text !== initialSnap.lastText))
+      ) {
+        hasNewResponse = true;
+      }
+
+      if (hasNewResponse && status && status.text && status.text.length > 10) {
         if (!status.isStreaming && status.text === lastContent) {
           stableCount++;
-          if (stableCount >= 4) {
+          if (stableCount >= 3) {
             onStatus?.("Gemini generation completed.");
             return status.text;
           }
@@ -316,7 +355,7 @@ async function runGeminiWeb(prompt: string, onStatus?: (msg: string) => void, cd
     }
 
     if (lastContent.trim().length > 0) return lastContent;
-    throw new Error("Reached 1 hour maximum limit waiting for Gemini response to finish.");
+    throw new Error(`Timed out after ${Math.round(maxWaitMs / 1000)}s waiting for Gemini Web response to finish.`);
   } finally {
     client.close();
   }
@@ -325,7 +364,7 @@ async function runGeminiWeb(prompt: string, onStatus?: (msg: string) => void, cd
 /**
  * Automates prompt execution in ChatGPT Web (chatgpt.com).
  */
-async function runChatGPTWeb(prompt: string, onStatus?: (msg: string) => void, cdpBaseUrl?: string): Promise<string> {
+async function runChatGPTWeb(prompt: string, onStatus?: (msg: string) => void, cdpBaseUrl?: string, timeoutMs = 10 * 60 * 1000): Promise<string> {
   const CHATGPT_URL = "https://chatgpt.com";
   onStatus?.("Opening ChatGPT Web in browser...");
 
@@ -355,90 +394,125 @@ async function runChatGPTWeb(prompt: string, onStatus?: (msg: string) => void, c
       throw new Error("Could not find ChatGPT prompt box. Please make sure you are signed into https://chatgpt.com in the opened browser window.");
     }
 
+    // Record existing assistant responses before sending (never match user <article> turns)
+    const initialSnap = await client.evaluate<{ count: number; lastText: string }>(`
+      (() => {
+        const responses = document.querySelectorAll('div[data-message-author-role="assistant"], [class*="agent-turn"]');
+        const last = responses.length > 0 ? responses[responses.length - 1] : null;
+        return {
+          count: responses.length,
+          lastText: last ? (last.innerText || last.textContent || '').trim() : '',
+        };
+      })()
+    `) || { count: 0, lastText: "" };
+
     onStatus?.("Inputting prompt into ChatGPT...");
 
-    // Focus editor and insert text
-    await client.evaluate(`
+    // Focus editor and insert multiline prompt atomically via insertHTML (prevents premature Enter-submit)
+    const inserted = await client.evaluate<boolean>(`
       (() => {
         const el = document.querySelector('#prompt-textarea, [contenteditable="true"], textarea, [data-testid="textbox"]');
-        if (el) {
-          el.focus();
-          document.execCommand('selectAll', false, null);
-          document.execCommand('delete', false, null);
-        }
-      })()
-    `);
-
-    await new Promise((r) => setTimeout(r, 200));
-
-    // Native CDP multiline text insertion
-    await client.send("Input.insertText", { text: prompt });
-
-    // Ensure ProseMirror state is updated
-    await client.evaluate(`
-      (() => {
-        const el = document.querySelector('#prompt-textarea');
-        if (el && (!el.innerText || el.innerText.trim().length === 0)) {
-          el.innerHTML = '<p>' + ${JSON.stringify(prompt)}.replace(/\\n/g, '<br>') + '</p>';
-        }
-        if (el) {
+        if (!el) return false;
+        el.focus();
+        if (el.tagName && el.tagName.toLowerCase() === 'textarea') {
+          const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+          if (setter) setter.call(el, ${JSON.stringify(prompt)});
+          else el.value = ${JSON.stringify(prompt)};
           el.dispatchEvent(new Event('input', { bubbles: true }));
           el.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
         }
+        document.execCommand('selectAll', false, null);
+        document.execCommand('delete', false, null);
+        const escaped = ${JSON.stringify(prompt)}
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/\\r?\\n/g, '<br>');
+        const ok = document.execCommand('insertHTML', false, escaped);
+        if (!ok || !(el.innerText || '').trim()) {
+          el.innerHTML = '<p>' + escaped + '</p>';
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return (el.innerText || '').trim().length > 0;
       })()
     `);
+
+    if (!inserted) {
+      await client.send("Input.insertText", { text: prompt.replace(/\r?\n+/g, " ") });
+    }
 
     await new Promise((r) => setTimeout(r, 600));
 
     onStatus?.("Submitting prompt...");
-    // Trigger submit via Enter key and button click
-    await client.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
-    await client.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
-
-    await client.evaluate(`
+    const clicked = await client.evaluate<boolean>(`
       (() => {
-        const sendBtn = document.querySelector('button[data-testid="send-button"], button[aria-label*="Send"], button[aria-label*="send"]');
-        if (sendBtn && !sendBtn.disabled) {
+        const sendBtn = document.querySelector('button[data-testid="send-button"], button[aria-label*="Send" i]');
+        if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') {
           sendBtn.click();
+          return true;
         }
+        return false;
       })()
     `);
 
-    onStatus?.("Waiting for ChatGPT to generate response (no timeout for up to 1 hour)...");
-    await new Promise((r) => setTimeout(r, 2000));
+    if (!clicked) {
+      await client.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+      await client.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    }
+
+    const maxWaitMs = Math.max(60_000, timeoutMs);
+    onStatus?.(`Waiting for ChatGPT to generate response (up to ${Math.round(maxWaitMs / 60000)} min)...`);
+    await new Promise((r) => setTimeout(r, 1500));
 
     let lastContent = "";
     let stableCount = 0;
+    let sawStreaming = false;
+    let hasNewResponse = false;
+    const waitStartedAt = Date.now();
 
-    // Wait up to 1 hour (3000 iterations * 1200ms = 3600s)
-    for (let i = 0; i < 3000; i++) {
+    while (Date.now() - waitStartedAt < maxWaitMs) {
       await new Promise((r) => setTimeout(r, 1200));
 
-      const status = await client.evaluate<{ text: string; isStreaming: boolean }>(`
+      const status = await client.evaluate<{ count: number; text: string; isStreaming: boolean }>(`
         (() => {
-          const stopBtn = document.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop"], button[aria-label*="stop"]');
-          const responses = document.querySelectorAll('div[data-message-author-role="assistant"], .markdown.prose, [class*="agent-turn"], article');
+          const stopBtn = document.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop" i]');
+          const responses = document.querySelectorAll('div[data-message-author-role="assistant"], [class*="agent-turn"]');
           let text = '';
           if (responses.length > 0) {
             const latest = responses[responses.length - 1];
-            text = latest ? (latest.innerText || latest.textContent || '') : '';
-          }
-          if (!text || text.length < 10) {
-            const body = document.body.innerText || '';
-            const match = body.match(/\\{[\\s\\S]*"chapters"[\\s\\S]*\\}/);
-            if (match) text = match[0];
+            if (latest) {
+              const codeBlocks = Array.from(latest.querySelectorAll('pre code'));
+              const jsonBlock = [...codeBlocks].reverse().find((el) => {
+                const t = (el.textContent || '').trim();
+                return (t.startsWith('{') || t.startsWith('[')) && t.length > 20;
+              });
+              text = jsonBlock ? (jsonBlock.textContent || '') : (latest.innerText || latest.textContent || '');
+            }
           }
           return {
+            count: responses.length,
             text: text.trim(),
             isStreaming: !!stopBtn,
           };
         })()
       `);
 
-      if (status && status.text && status.text.length > 10) {
+      if (status?.isStreaming) sawStreaming = true;
+      if (
+        status &&
+        (status.count > initialSnap.count ||
+          sawStreaming ||
+          (status.text.length > 10 && status.text !== initialSnap.lastText))
+      ) {
+        hasNewResponse = true;
+      }
+
+      if (hasNewResponse && status && status.text && status.text.length > 10) {
         if (!status.isStreaming && status.text === lastContent) {
           stableCount++;
-          if (stableCount >= 4) {
+          if (stableCount >= 3) {
             onStatus?.("ChatGPT generation completed.");
             return status.text;
           }
@@ -450,7 +524,7 @@ async function runChatGPTWeb(prompt: string, onStatus?: (msg: string) => void, c
     }
 
     if (lastContent.trim().length > 0) return lastContent;
-    throw new Error("Reached 1 hour maximum limit waiting for ChatGPT to finish generating.");
+    throw new Error(`Timed out after ${Math.round(maxWaitMs / 1000)}s waiting for ChatGPT Web response to finish.`);
   } finally {
     client.close();
   }
@@ -498,9 +572,9 @@ export async function callBrowserAI(
 
   let content = "";
   if (detectedTarget === "chatgpt") {
-    content = await runChatGPTWeb(prompt, options?.onStatus, cdpBaseUrl);
+    content = await runChatGPTWeb(prompt, options?.onStatus, cdpBaseUrl, options?.timeoutMs);
   } else {
-    content = await runGeminiWeb(prompt, options?.onStatus, cdpBaseUrl);
+    content = await runGeminiWeb(prompt, options?.onStatus, cdpBaseUrl, options?.timeoutMs);
   }
 
   return {

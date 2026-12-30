@@ -7,6 +7,7 @@ import { firestore, nextId, nextNIds, docToObj, snapshotToArr, nowTs } from "@wo
 import { requireAuth, simpleDecrypt } from "../lib/auth.js";
 import { randomUUID } from "crypto";
 import { runJEEPipeline, GenerationRequest, QUALITY, isJeeGenerationAllowedContext } from "../lib/pipeline.js";
+import { formatQuestionCode } from "../lib/questionSeen.js";
 
 const router = Router();
 const activeControllers = new Map<string, AbortController>();
@@ -155,6 +156,7 @@ router.post("/generation/start", requireAuth, async (req, res) => {
             const qId = qIds[i]!;
             batch.set(firestore.collection("questions").doc(String(qId)), {
               id: qId,
+              questionCode: formatQuestionCode(qId),
               question:           r.question,
               questionType:       params.questionType,
               difficulty:         params.difficulty,

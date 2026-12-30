@@ -5,15 +5,111 @@ import { callAIWithTokens, parseJSON, repairJsonWithLatex } from "../lib/pipelin
 
 const router = Router();
 
-const LANG_NAMES: Record<string, string> = {
+export const LANG_NAMES: Record<string, string> = {
   hi: "Hindi", gu: "Gujarati", mr: "Marathi", ta: "Tamil",
   te: "Telugu", bn: "Bengali", fr: "French", de: "German",
   es: "Spanish", ar: "Arabic", zh: "Chinese (Simplified)",
   ja: "Japanese", ko: "Korean", ur: "Urdu", pa: "Punjabi",
 };
 
+interface ResolvedTranslationAI {
+  token: string;
+  model: string;
+  providerType: string;
+  baseUrl?: string;
+}
+
+function normalizeTranslationModel(model: string | undefined, providerType: string): string {
+  let clean = (model || "").replace(/^models\//, "").trim();
+  if (providerType === "gemini") {
+    if (
+      !clean ||
+      clean === "Gemini" ||
+      clean === "gemini" ||
+      clean === "Gemini Web" ||
+      clean === "Gemini Flash" ||
+      /gemini-(1\.0|1\.5|2\.0)/i.test(clean)
+    ) {
+      return "gemini-3.5-flash-lite";
+    }
+  }
+  return clean || "gemini-3.5-flash-lite";
+}
+
+export async function resolveTranslationAI(preferredProviderId?: string | number, preferredModel?: string): Promise<ResolvedTranslationAI> {
+  let provider: any = null;
+
+  if (preferredProviderId) {
+    const pDoc = await firestore.collection("aiProviders").doc(String(preferredProviderId)).get();
+    if (pDoc.exists) provider = pDoc.data();
+  }
+
+  if (!provider) {
+    const activeSnap = await firestore.collection("aiProviders").where("isActive", "==", true).get();
+    const activeList = snapshotToArr(activeSnap) as any[];
+    provider =
+      activeList.find((p) => p.providerType !== "local_stealth" && p.providerType !== "browser_web" && (p.encryptedToken || p.apiKey || p.accessToken)) ||
+      activeList.find((p) => p.encryptedToken || p.apiKey || p.accessToken || p.providerType === "custom_local") ||
+      activeList[0];
+  }
+
+  if (!provider) {
+    const anySnap = await firestore.collection("aiProviders").limit(10).get();
+    const anyList = snapshotToArr(anySnap) as any[];
+    provider =
+      anyList.find((p) => p.providerType !== "local_stealth" && p.providerType !== "browser_web" && (p.encryptedToken || p.apiKey || p.accessToken)) ||
+      anyList[0];
+  }
+
+  if (!provider) {
+    throw new Error("No active AI provider configured");
+  }
+
+  const providerType: string = provider.providerType || "gemini";
+  const rawToken = provider.encryptedToken
+    ? simpleDecrypt(provider.encryptedToken as string)
+    : (provider.apiKey || provider.accessToken || "");
+  const token = (rawToken || "").trim().replace(/^["']|["']$/g, "");
+  const rawModel = preferredModel || provider.defaultModel || provider.availableModels?.[0];
+  const model = normalizeTranslationModel(rawModel, providerType);
+
+  return { token, model, providerType, baseUrl: provider.baseUrl };
+}
+
+function extractTranslatedArray(rawContent: string): any[] | null {
+  let parsed: any = null;
+  try {
+    parsed = parseJSON<any>(rawContent);
+  } catch {
+    try {
+      parsed = JSON.parse(repairJsonWithLatex(rawContent));
+    } catch {
+      const objMatch = rawContent.match(/\{[\s\S]*\}/);
+      const arrMatch = rawContent.match(/\[[\s\S]*\]/);
+      const candidate = objMatch?.[0] || arrMatch?.[0];
+      if (candidate) {
+        parsed = JSON.parse(repairJsonWithLatex(candidate));
+      }
+    }
+  }
+
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && typeof parsed === "object") {
+    if (Array.isArray(parsed.items)) return parsed.items;
+    if (Array.isArray(parsed.translations)) return parsed.translations;
+    const arrayKey = Object.keys(parsed).find((k) => Array.isArray(parsed[k]));
+    if (arrayKey) return parsed[arrayKey];
+    // Handle numeric string keys like { "0": "...", "1": "..." }
+    const numericKeys = Object.keys(parsed).filter((k) => /^\d+$/.test(k));
+    if (numericKeys.length > 0) {
+      return numericKeys.sort((a, b) => Number(a) - Number(b)).map((k) => parsed[k]);
+    }
+  }
+  return null;
+}
+
 // ── Helper to process translations with math placeholders ──
-async function protectMathAndTranslate(
+export async function protectMathAndTranslate(
   texts: string[],
   langName: string,
   token: string,
@@ -21,28 +117,33 @@ async function protectMathAndTranslate(
   providerType: string,
   baseUrl?: string
 ): Promise<string[]> {
+  const stringTexts = texts.map((s) => (typeof s === "string" ? s : String(s ?? "")));
+  if (stringTexts.every((s) => !s.trim())) {
+    return stringTexts;
+  }
+
   const mathBlocks: string[] = [];
-  
+
   const protectMath = (s: string) => {
     if (!s) return s;
-    return s.replace(/\$\$(.*?)\$\$|\$(.*?)\$|\\\((.*?)\\\)|\\\[(.*?)\\\]/gs, (match) => {
+    return s.replace(/\$\$([\s\S]*?)\$\$|\\\[([\s\S]*?)\\\]|\$([^$\r\n]+?)\$|\\\(([\s\S]*?)\\\)/g, (match) => {
       mathBlocks.push(match);
       return `{{EQ${mathBlocks.length - 1}}}`;
     });
   };
 
-  const protectedTexts = texts.map(protectMath);
+  const protectedTexts = stringTexts.map(protectMath);
 
   let systemPrompt = `You are a specialized educational content translator for competitive school and college exams (JEE/NEET/CBSE/NCERT/State Boards).
-Translate the given JSON array of strings from English to ${langName}.
+Translate every string in the given "items" array into ${langName} (automatically detect the source language of each item — e.g. English, Gujarati, Hindi, Marathi, etc.; if an item is already in ${langName}, keep it natural in ${langName}).
 
 CRITICAL RULES:
-1. TRANSLATE ONLY THE NATURAL LANGUAGE PROSE.
+1. TRANSLATE ONLY THE NATURAL LANGUAGE PROSE into ${langName}.
 2. DO NOT modify, translate, or transliterate ANY mathematical symbols, variables (e.g., x, y, P₁, θ, r⃗, cosθ, α, β), numbers, formulas, equations, chemical formulas, or coordinate points. Keep them EXACTLY as they appear, including all Unicode subscripts/superscripts and vector symbols.
 3. DO NOT duplicate equations. If an equation or mathematical expression appears once in the source, output it exactly once.
 4. Do NOT modify or translate any placeholders like {{EQ0}}, {{EQ1}}, etc. Preserve them exactly as they are.
-5. Return a valid JSON array of strings with the exact same length as the input.
-6. Return ONLY the JSON array, no explanation.`;
+5. Output ONLY a valid JSON object of the exact form: { "items": [ ... ] } where "items" has the EXACT SAME length (${protectedTexts.length}) and order as the input array.
+6. Keep empty strings as "". Return ONLY JSON, no markdown or explanation.`;
 
   if (langName.toLowerCase() === "gujarati") {
     systemPrompt += `
@@ -60,52 +161,54 @@ CRITICAL RULES:
   - Quotient -> ભાગફળ`;
   }
 
-  const userPrompt = JSON.stringify(protectedTexts);
+  const userPrompt = JSON.stringify({ items: protectedTexts });
+  const resolvedModel = normalizeTranslationModel(model, providerType);
 
-  try {
-    const result = await callAIWithTokens(
-      token, model, providerType,
-      systemPrompt, userPrompt,
-      0.2, 4096, true,
-      baseUrl
-    );
-
-    let translated: string[] = [];
+  let lastErr: Error | null = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      translated = parseJSON<string[]>(result.content);
-    } catch {
-      try {
-        translated = JSON.parse(repairJsonWithLatex(result.content));
-      } catch {
-        const match = result.content.match(/\[[\s\S]*\]/);
-        if (match) {
-          translated = JSON.parse(repairJsonWithLatex(match[0]));
-        } else {
-          throw new Error("AI did not return a valid JSON array");
+      const result = await callAIWithTokens(
+        token,
+        resolvedModel,
+        providerType,
+        systemPrompt,
+        userPrompt,
+        attempt === 1 ? 0.2 : 0.1,
+        8192,
+        true,
+        baseUrl
+      );
+
+      const translatedArr = extractTranslatedArray(result.content);
+      if (!translatedArr || translatedArr.length === 0) {
+        throw new Error("AI did not return a valid translated array");
+      }
+
+      if (translatedArr.length !== stringTexts.length) {
+        throw new Error(`Translation count mismatch: expected ${stringTexts.length}, got ${translatedArr.length}`);
+      }
+
+      const restoreMath = (s: string) => {
+        if (!s) return s;
+        let restored = s;
+        for (let i = 0; i < mathBlocks.length; i++) {
+          const regex = new RegExp(`\\{\\{\\s*EQ${i}\\s*\\}\\}`, "g");
+          restored = restored.replace(regex, () => mathBlocks[i]);
         }
-      }
+        return restored;
+      };
+
+      return translatedArr.map((val, idx) => {
+        if (val == null) return stringTexts[idx];
+        return restoreMath(String(val));
+      });
+    } catch (err: any) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      console.warn(`[protectMathAndTranslate] Attempt ${attempt} failed (${resolvedModel}/${providerType}): ${lastErr.message}`);
     }
-
-    if (!Array.isArray(translated) || translated.length !== texts.length) {
-      // If length mismatch, fill with original
-      translated = texts.map((t, i) => (translated[i] != null ? String(translated[i]) : t));
-    }
-
-    const restoreMath = (s: string) => {
-      if (!s) return s;
-      let restored = s;
-      for (let i = 0; i < mathBlocks.length; i++) {
-        const regex = new RegExp(`\\{\\{\\s*EQ${i}\\s*\\}\\}`, 'g');
-        restored = restored.replace(regex, () => mathBlocks[i]);
-      }
-      return restored;
-    };
-
-    return translated.map(restoreMath);
-  } catch (err: any) {
-    console.warn(`[protectMathAndTranslate] Fallback to original text due to: ${err.message}`);
-    return texts;
   }
+
+  throw lastErr || new Error("Translation failed");
 }
 
 // ── AI-powered translation (uses the stored AI provider, no external API key needed) ──
@@ -119,17 +222,9 @@ router.post("/ai-translate", requireAuth, async (req: Request, res: Response) =>
 
     const langName = LANG_NAMES[targetLanguage] ?? targetLanguage;
 
-    const snap = await firestore.collection("aiProviders").where("isActive", "==", true).limit(1).get();
-    if (snap.empty) {
-      res.status(500).json({ error: "No active AI provider configured" });
-      return;
-    }
-    const provider = snapshotToArr(snap)[0] as any;
-    const rawToken = provider.encryptedToken ? simpleDecrypt(provider.encryptedToken as string) : (provider.apiKey || provider.accessToken || "");
-    const token = (rawToken || "").trim().replace(/^["']|["']$/g, "");
-    const model: string = provider.defaultModel ?? "gemini-2.0-flash";
+    const { token, model, providerType, baseUrl } = await resolveTranslationAI();
 
-    const translated = await protectMathAndTranslate(texts, langName, token, model, provider.providerType, provider.baseUrl);
+    const translated = await protectMathAndTranslate(texts, langName, token, model, providerType, baseUrl);
     res.json({ translations: translated });
   } catch (error: any) {
     req.log?.error({ err: error }, "AI translate error");
@@ -163,29 +258,7 @@ router.post("/ai/batch-translate-questions", requireAuth, async (req: Request, r
 
     const langName = LANG_NAMES[targetLanguage] ?? targetLanguage;
 
-    let providerDoc: any = null;
-    if (providerId) {
-      const pDoc = await firestore.collection("aiProviders").doc(String(providerId)).get();
-      if (pDoc.exists) providerDoc = pDoc;
-    }
-    if (!providerDoc) {
-      const snap = await firestore.collection("aiProviders").where("isActive", "==", true).limit(1).get();
-      if (!snap.empty) providerDoc = snap.docs[0];
-    }
-    if (!providerDoc) {
-      const snap = await firestore.collection("aiProviders").limit(1).get();
-      if (!snap.empty) providerDoc = snap.docs[0];
-    }
-
-    if (!providerDoc) {
-      res.status(500).json({ error: "No active AI provider configured" });
-      return;
-    }
-
-    const provider = providerDoc.data() as any;
-    const rawToken = provider.encryptedToken ? simpleDecrypt(provider.encryptedToken) : (provider.apiKey || provider.accessToken || "");
-    const token = (rawToken || "").trim().replace(/^["']|["']$/g, "");
-    const selectedModel: string = model || provider.defaultModel || provider.availableModels?.[0] || "gemini-2.0-flash";
+    const { token, model: selectedModel, providerType, baseUrl } = await resolveTranslationAI(providerId, model);
 
     // Process questions in small chunks of 3-4 items concurrently with Promise.all
     const CHUNK_SIZE = 4;
@@ -235,13 +308,13 @@ Return JSON array in this format:
           const aiResult = await callAIWithTokens(
             token,
             selectedModel,
-            provider.providerType || "gemini",
+            providerType,
             systemPrompt,
             userPrompt,
             0.2,
             8192,
             true,
-            provider.baseUrl
+            baseUrl
           );
 
           let chunkList: any[] = [];
@@ -288,8 +361,8 @@ Return JSON array in this format:
                 langName,
                 token,
                 selectedModel,
-                provider.providerType || "gemini",
-                provider.baseUrl
+                providerType,
+                baseUrl
               );
 
               const translatedQ = transTexts[0] || q.question;
@@ -395,37 +468,106 @@ router.post("/translate-question", requireAuth, async (req: Request, res: Respon
     }
     const q = qDoc.data() as any;
 
-    const texts = [
-      q.question || "",
-      q.explanation || "",
-      q.options || "",
-      q.correctAnswer || ""
+    const langName = LANG_NAMES[targetLanguage] ?? targetLanguage;
+    const { token, model, providerType, baseUrl } = await resolveTranslationAI();
+
+    // Unpack options regardless of stored shape (Array<{id,text}>, string[], Record<string,string>, JSON string, or plain string)
+    let parsedOptions: any = q.options;
+    let optionsWasJsonString = false;
+    if (typeof parsedOptions === "string") {
+      const trimmedOpts = parsedOptions.trim();
+      if ((trimmedOpts.startsWith("[") && trimmedOpts.endsWith("]")) || (trimmedOpts.startsWith("{") && trimmedOpts.endsWith("}"))) {
+        try {
+          parsedOptions = JSON.parse(trimmedOpts);
+          optionsWasJsonString = true;
+        } catch {
+          // keep as plain string
+        }
+      }
+    }
+
+    const textsToTranslate: string[] = [
+      String(q.question || ""),
+      String(q.explanation || ""),
     ];
 
-    const langName = LANG_NAMES[targetLanguage] ?? targetLanguage;
+    const rawAnswer = q.correctAnswer != null ? String(q.correctAnswer).trim() : "";
+    const isShortOptionOrNumber = !rawAnswer || /^[A-Da-d0-9.\-+\s()]+$/.test(rawAnswer);
+    const answerIdx = isShortOptionOrNumber ? -1 : textsToTranslate.push(rawAnswer) - 1;
 
-    const snap = await firestore.collection("aiProviders").where("isActive", "==", true).limit(1).get();
-    if (snap.empty) {
-      res.status(500).json({ error: "No active AI provider configured" });
-      return;
+    type OptionRebuildMode =
+      | { kind: "none" }
+      | { kind: "string"; idx: number }
+      | { kind: "array"; entries: Array<{ idx: number; isObj: boolean; orig: any }> }
+      | { kind: "object"; entries: Array<{ key: string; idx: number }> };
+
+    let optMode: OptionRebuildMode = { kind: "none" };
+    if (Array.isArray(parsedOptions)) {
+      const entries = parsedOptions.map((item: any) => {
+        const isObj = item !== null && typeof item === "object";
+        const str = isObj ? String(item.text ?? item.value ?? "") : String(item ?? "");
+        const idx = textsToTranslate.push(str) - 1;
+        return { idx, isObj, orig: item };
+      });
+      optMode = { kind: "array", entries };
+    } else if (parsedOptions && typeof parsedOptions === "object") {
+      const entries = Object.entries(parsedOptions).map(([key, val]) => {
+        const idx = textsToTranslate.push(String(val ?? "")) - 1;
+        return { key, idx };
+      });
+      optMode = { kind: "object", entries };
+    } else if (typeof parsedOptions === "string" && parsedOptions.trim().length > 0) {
+      const idx = textsToTranslate.push(parsedOptions) - 1;
+      optMode = { kind: "string", idx };
     }
-    const provider = snapshotToArr(snap)[0] as any;
-    const token = simpleDecrypt(provider.encryptedToken as string);
-    const model: string = provider.defaultModel ?? "gemini-2.0-flash";
 
-    const translated = await protectMathAndTranslate(texts, langName, token, model, provider.providerType);
+    const translated = await protectMathAndTranslate(
+      textsToTranslate,
+      langName,
+      token,
+      model,
+      providerType,
+      baseUrl
+    );
 
-    const translations = q.translations || {};
-    translations[targetLanguage] = {
-      question: translated[0],
-      explanation: translated[1],
-      options: translated[2],
-      correctAnswer: translated[3],
+    let translatedOptions: any = q.options ?? "";
+    if (optMode.kind === "array") {
+      const rebuilt = optMode.entries.map((entry) => {
+        const nextText = translated[entry.idx] ?? "";
+        if (entry.isObj) {
+          return { ...entry.orig, text: nextText };
+        }
+        return nextText;
+      });
+      translatedOptions = optionsWasJsonString ? JSON.stringify(rebuilt) : rebuilt;
+    } else if (optMode.kind === "object") {
+      const rebuiltObj: Record<string, string> = {};
+      for (const entry of optMode.entries) {
+        rebuiltObj[entry.key] = translated[entry.idx] ?? "";
+      }
+      translatedOptions = optionsWasJsonString ? JSON.stringify(rebuiltObj) : rebuiltObj;
+    } else if (optMode.kind === "string") {
+      translatedOptions = translated[optMode.idx] ?? "";
+    }
+
+    const translatedEntry = {
+      question: translated[0] || String(q.question || ""),
+      explanation: translated[1] || String(q.explanation || ""),
+      options: translatedOptions,
+      correctAnswer: answerIdx >= 0 ? (translated[answerIdx] || rawAnswer) : (q.correctAnswer ?? ""),
     };
 
-    await firestore.collection("questions").doc(String(questionId)).update({ translations });
+    const mergedTranslations = {
+      ...(q.translations && typeof q.translations === "object" ? q.translations : {}),
+      [targetLanguage]: translatedEntry,
+    };
 
-    res.json({ success: true, translations });
+    await firestore
+      .collection("questions")
+      .doc(String(questionId))
+      .set({ translations: { [targetLanguage]: translatedEntry } }, { merge: true });
+
+    res.json({ success: true, translations: mergedTranslations });
   } catch (error: any) {
     req.log?.error({ err: error }, "AI translate question error");
     res.status(500).json({ error: "AI translation failed", details: error.message });

@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { useStudentStore } from '@/hooks/use-student-store';
 import { useThemeStore } from '@/hooks/use-theme';
-import { Sheet, SheetContent, SheetTrigger } from '@/components/ui/sheet';
+import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
 import { auth } from '@/lib/firebase';
@@ -95,6 +95,8 @@ export function StudentLayout({ children }: { children: React.ReactNode }) {
             </Button>
           </SheetTrigger>
           <SheetContent side="left" className="w-[240px] flex flex-col">
+            <SheetTitle className="sr-only">Student Navigation</SheetTitle>
+            <SheetDescription className="sr-only">Navigation links for the student portal.</SheetDescription>
             <div className="flex h-14 items-center px-2">
               <span className="font-semibold tracking-tight text-lg">Student Portal</span>
             </div>

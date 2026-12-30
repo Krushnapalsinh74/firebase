@@ -50,10 +50,12 @@ async function initBrowser() {
 app.post(['/api/chat', '/v1/chat/completions', '/api/chat/v1/chat/completions'], async (req, res) => {
     let prompt = req.body.prompt;
     
-    // Handle OpenAI-style messages array if provided
+    // Preserve all OpenAI-style messages, especially the system instructions.
     if (req.body.messages && Array.isArray(req.body.messages)) {
-        const lastMessage = req.body.messages[req.body.messages.length - 1];
-        prompt = lastMessage.content;
+        prompt = req.body.messages
+            .filter(message => message && typeof message.content === 'string')
+            .map(message => `[${String(message.role || 'user').toUpperCase()} MESSAGE]\n${message.content}`)
+            .join('\n\n');
     }
 
     if (!prompt) return res.status(400).json({ error: { message: "No prompt provided." } });
@@ -239,6 +241,14 @@ app.post(['/api/chat', '/v1/chat/completions', '/api/chat/v1/chat/completions'],
 
             return "No response found";
         });
+
+        if (!responseText || responseText.trim() === "No response found") {
+            return res.status(502).json({
+                error: {
+                    message: "No ChatGPT answer was detected. Sign in in the browser window and retry after the answer finishes."
+                }
+            });
+        }
 
         console.log("[API] Response retrieved successfully.");
         res.json({

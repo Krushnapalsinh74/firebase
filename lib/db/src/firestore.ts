@@ -25,6 +25,11 @@ if (!getApps().length) {
 // Use a named database if FIRESTORE_DATABASE_ID is set, otherwise use the default.
 const dbId = process.env["FIRESTORE_DATABASE_ID"];
 export const firestore = dbId ? getFirestore(getApp(), dbId) : getFirestore();
+try {
+  firestore.settings({ ignoreUndefinedProperties: true });
+} catch {
+  // Ignore if settings were already applied before a hot reload
+}
 export { Timestamp, FieldValue };
 
 // ─── Auto-increment helpers ───────────────────────────────────────────────────

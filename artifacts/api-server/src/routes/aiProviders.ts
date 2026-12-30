@@ -6,6 +6,10 @@ const router = Router();
 
 function safeProvider(p: Record<string, any>) {
   const { encryptedToken, ...rest } = p;
+  if (rest.providerType === "groq") {
+    const existing = Array.isArray(rest.availableModels) ? rest.availableModels : [];
+    rest.availableModels = Array.from(new Set([...existing, ...getDefaultModels("groq")]));
+  }
   return rest;
 }
 
@@ -205,7 +209,15 @@ function getDefaultModels(providerType: string): string[] {
     case "gemini":
       return ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-pro"];
     case "groq":
-      return ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "mixtral-8x7b-32768"];
+      return [
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "mixtral-8x7b-32768",
+        "qwen/qwen3.8-27b",
+        "meta-models/muse-spark-open",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "meta-llama/llama-4-maverick-17b-128e-instruct",
+      ];
     case "openai":
       return ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo"];
     case "anthropic":

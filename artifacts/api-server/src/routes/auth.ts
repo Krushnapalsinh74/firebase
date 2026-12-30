@@ -56,13 +56,17 @@ router.post("/auth/login", async (req, res) => {
       // Continue normal login flow
     }
 
-    const snap = await firestore.collection("users").where("email", "==", email).limit(1).get();
+    const cleanEmail = email.toLowerCase().trim();
+    let snap = await firestore.collection("users").where("email", "==", cleanEmail).limit(1).get();
+    if (snap.empty && cleanEmail !== email.trim()) {
+      snap = await firestore.collection("users").where("email", "==", email.trim()).limit(1).get();
+    }
     if (snap.empty) {
       res.status(401).json({ error: "Invalid credentials" });
       return;
     }
     const user = docToObj(snap.docs[0]!) as any;
-    if (!user || !user.isActive) {
+    if (!user || !user.isActive || !user.passwordHash) {
       res.status(401).json({ error: "Invalid credentials" });
       return;
     }

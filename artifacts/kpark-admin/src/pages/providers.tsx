@@ -15,7 +15,7 @@ import { Button } from '@/components/ui/button';
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from '@/components/ui/form';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
 import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -51,6 +51,7 @@ const PROVIDER_MODELS: Record<string, string[]> = {
     'gemini-1.5-flash',
     'gemini-1.5-flash-002',
     'gemini-3.5-flash',
+    'gemini-3.8-flash',
     'gemini-pro',
   ],
   groq: [
@@ -59,6 +60,10 @@ const PROVIDER_MODELS: Record<string, string[]> = {
     'llama-3.1-8b-instant',
     'mixtral-8x7b-32768',
     'gemma2-9b-it',
+    'qwen/qwen3.8-27b',
+    'meta-models/muse-spark-open',
+    'meta-llama/llama-4-scout-17b-16e-instruct',
+    'meta-llama/llama-4-maverick-17b-128e-instruct',
   ],
   azure_openai: [
     'gpt-4o',
@@ -166,6 +171,9 @@ export default function ProvidersPage() {
           <SheetContent className="sm:max-w-md overflow-y-auto">
             <SheetHeader>
               <SheetTitle>Add AI Provider</SheetTitle>
+              <SheetDescription className="sr-only">
+                Configure an AI provider endpoint, model list, and API key.
+              </SheetDescription>
             </SheetHeader>
             <div className="mt-6">
               <ProviderForm onSuccess={() => setIsSheetOpen(false)} />

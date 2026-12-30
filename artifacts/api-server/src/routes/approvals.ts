@@ -2,6 +2,7 @@ import { Router } from "express";
 import { firestore, docToObj, snapshotToArr, nextId, nextNIds, nowTs } from "@workspace/db";
 import { requireAuth } from "../lib/auth.js";
 import { logActivity } from "../lib/audit.js";
+import { formatQuestionCode } from "../lib/questionSeen.js";
 
 const router = Router();
 
@@ -254,6 +255,7 @@ router.post("/approvals/:id/approve", requireAuth, async (req, res) => {
 
             const docData = {
               id: qId,
+              questionCode: formatQuestionCode(qId),
               question: q.question,
               questionType: q.questionType || "single_choice",
               difficulty: q.difficulty || "medium",

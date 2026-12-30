@@ -183,14 +183,355 @@ export interface AICallResult {
   finishReason: string;
 }
 
+const geminiModelsCache = new Map<string, { models: string[]; ts: number }>();
+
+/**
+ * Discovers live Gemini generateContent models for an API key, prioritizing fast Flash/Lite variants.
+ */
+export async function discoverLiveGeminiModels(apiKey: string): Promise<string[]> {
+  const key = (apiKey || "").trim();
+  if (!key) return ["gemini-3.5-flash-lite", "gemini-3.5-flash"];
+  const cached = geminiModelsCache.get(key.slice(-12));
+  if (cached && Date.now() - cached.ts < 30 * 60 * 1000 && cached.models.length > 0) {
+    return cached.models;
+  }
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`, {
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.ok) {
+      const data: any = await res.json();
+      const raw: any[] = Array.isArray(data?.models) ? data.models : [];
+      const names = raw
+        .filter((m) => Array.isArray(m?.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent"))
+        .map((m) => String(m?.name || "").replace(/^models\//, "").trim())
+        .filter((n) => n && !/embedding|imagen|veo|tts|audio|robotics|computer-use|aqa/i.test(n));
+      // Sort preferred fast/lite flash models first, newest versions higher
+      names.sort((a, b) => {
+        const score = (n: string) => {
+          let s = 0;
+          if (/flash-lite/i.test(n)) s += 40;
+          else if (/flash/i.test(n)) s += 30;
+          if (/3\.8/.test(n)) s += 18;
+          else if (/3\.5/.test(n)) s += 20;
+          else if (/3\./.test(n)) s += 16;
+          else if (/2\.5/.test(n)) s += 10;
+          if (/preview|exp/i.test(n)) s -= 2;
+          return -s;
+        };
+        return score(a) - score(b);
+      });
+      if (names.length > 0) {
+        geminiModelsCache.set(key.slice(-12), { models: names, ts: Date.now() });
+        return names;
+      }
+    }
+  } catch {
+    // fallback safely
+  }
+  return ["gemini-3.5-flash-lite", "gemini-3.5-flash"];
+}
+
+export function extractSuggestedModelFrom404(errText: string): string | null {
+  const m = String(errText || "").match(/use\s+models\/([a-zA-Z0-9._-]+)/i);
+  return m?.[1]?.trim() || null;
+}
+
+export async function callGeminiPdfWithTokens(opts: {
+  token: string;
+  model: string;
+  base64Pdf: string;
+  systemPrompt: string;
+  userPrompt: string;
+  temperature?: number;
+  maxTokens?: number;
+  jsonMode?: boolean;
+  timeoutMs?: number;
+}): Promise<AICallResult & { modelUsed: string }> {
+  const {
+    token,
+    model,
+    base64Pdf,
+    systemPrompt,
+    userPrompt,
+    temperature = 0.15,
+    maxTokens = 24576,
+    jsonMode = true,
+    timeoutMs = 110_000,
+  } = opts;
+  const cleanToken = (token || "").trim().replace(/^["']|["']$/g, "");
+  if (!cleanToken) {
+    throw new Error("Gemini AI provider has no API key configured.");
+  }
+
+  let activeModel = (model || "gemini-3.5-flash-lite").replace(/^models\//, "").trim();
+  if (!activeModel || /^gemini(-flash|-web)?$/i.test(activeModel) || /gemini-(1\.0|1\.5|2\.0)/i.test(activeModel)) {
+    activeModel = "gemini-3.5-flash-lite";
+  }
+
+  const sendDirectPdf = async (modelToUse: string): Promise<Response> => {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelToUse}:generateContent?key=${encodeURIComponent(cleanToken)}`;
+    const body: any = {
+      contents: [
+        {
+          role: "user",
+          parts: [
+            { inline_data: { mime_type: "application/pdf", data: base64Pdf } },
+            { text: userPrompt },
+          ],
+        },
+      ],
+      generationConfig: {
+        temperature,
+        maxOutputTokens: Math.max(maxTokens, 24576),
+        ...(jsonMode ? { responseMimeType: "application/json" } : {}),
+      },
+    };
+    if (systemPrompt) {
+      body.systemInstruction = { parts: [{ text: systemPrompt }] };
+    }
+    return fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": cleanToken },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  };
+
+  const tried = new Set<string>([activeModel]);
+  let response: Response | null = null;
+  let lastFetchErr: any = null;
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      response = await sendDirectPdf(activeModel);
+      lastFetchErr = null;
+    } catch (fetchErr: any) {
+      lastFetchErr = fetchErr;
+      response = null;
+      const liveModels = await discoverLiveGeminiModels(cleanToken);
+      const nextModel = liveModels.find((m) => !tried.has(m));
+      if (!nextModel) break;
+      activeModel = nextModel;
+      tried.add(activeModel);
+      continue;
+    }
+
+    if (response.ok) break;
+
+    if (response.status === 404) {
+      const errBody = await response.clone().text().catch(() => "");
+      const suggested = extractSuggestedModelFrom404(errBody);
+      const liveModels = await discoverLiveGeminiModels(cleanToken);
+      const candidates = [suggested, ...liveModels, "gemini-3.5-flash-lite", "gemini-3.5-flash"].filter(
+        (m): m is string => Boolean(m) && !tried.has(m)
+      );
+      if (candidates.length === 0) break;
+      activeModel = candidates[0]!;
+      tried.add(activeModel);
+      continue;
+    }
+
+    if (response.status === 429 || response.status === 503) {
+      await new Promise((r) => setTimeout(r, 2500));
+      const liveModels = await discoverLiveGeminiModels(cleanToken);
+      const nextModel = liveModels.find((m) => !tried.has(m));
+      if (nextModel) {
+        activeModel = nextModel;
+        tried.add(activeModel);
+      }
+      continue;
+    }
+    break;
+  }
+
+  if (!response) {
+    throw new Error(`Direct PDF Gemini call (${activeModel}) failed: ${lastFetchErr?.message || "timed out"}`);
+  }
+  if (!response.ok) {
+    const errTxt = await response.text().catch(() => "");
+    throw new Error(`Direct PDF Gemini HTTP ${response.status} (${activeModel}): ${errTxt.slice(0, 260)}`);
+  }
+
+  const data: any = await response.json();
+  const parts: any[] = data.candidates?.[0]?.content?.parts || [];
+  const nonThoughtText = parts
+    .filter((p) => !p?.thought && typeof p?.text === "string")
+    .map((p) => p.text)
+    .join("");
+  const content = nonThoughtText || parts.map((p) => (typeof p?.text === "string" ? p.text : "")).join("");
+  const pt = data.usageMetadata?.promptTokenCount || 0;
+  const ct = data.usageMetadata?.candidatesTokenCount || 0;
+  const finishReason = String(data.candidates?.[0]?.finishReason || "stop").toLowerCase();
+
+  return { content, promptTokens: pt, completionTokens: ct, finishReason, modelUsed: activeModel };
+}
+
+export async function callVisionPageWithTokens(opts: {
+  token: string;
+  model: string;
+  providerType: string;
+  base64Image: string;
+  systemPrompt: string;
+  userPrompt: string;
+  temperature?: number;
+  maxTokens?: number;
+  jsonMode?: boolean;
+  customBaseUrl?: string;
+  timeoutMs?: number;
+}): Promise<AICallResult & { modelUsed: string }> {
+  const {
+    token,
+    model,
+    providerType,
+    base64Image,
+    systemPrompt,
+    userPrompt,
+    temperature = 0.15,
+    maxTokens = 8192,
+    jsonMode = true,
+    customBaseUrl,
+    timeoutMs = 85_000,
+  } = opts;
+  const cleanToken = (token || "").trim().replace(/^["']|["']$/g, "");
+  if (!cleanToken) {
+    throw new Error(`AI Provider (${providerType}) has no API key configured.`);
+  }
+
+  if (providerType === "anthropic") {
+    const response = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": cleanToken,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: maxTokens,
+        system: systemPrompt,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "image",
+                source: { type: "base64", media_type: "image/jpeg", data: base64Image },
+              },
+              { type: "text", text: userPrompt },
+            ],
+          },
+        ],
+        temperature,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) {
+      const err = await response.text().catch(() => "");
+      throw new Error(`Anthropic Vision API error ${response.status}: ${err.slice(0, 240)}`);
+    }
+    const data: any = await response.json();
+    const content = data.content?.find((c: any) => c.type === "text")?.text || "";
+    return {
+      content,
+      promptTokens: data.usage?.input_tokens || 0,
+      completionTokens: data.usage?.output_tokens || 0,
+      finishReason: data.stop_reason || "stop",
+      modelUsed: model,
+    };
+  }
+
+  const endpoint =
+    providerType === "custom_local" && customBaseUrl
+      ? `${customBaseUrl.trim().replace(/\/+$/, "")}/v1/chat/completions`
+      : OPENAI_COMPAT_ENDPOINTS[providerType] ?? OPENAI_COMPAT_ENDPOINTS.groq;
+
+  const primaryMaxTokens =
+    providerType === "github_models" || providerType === "together"
+      ? Math.min(maxTokens, 8192)
+      : Math.min(maxTokens, 16384);
+
+  const sendCompat = async (useJsonFormat: boolean, tokenCap: number) => {
+    const body: any = {
+      model,
+      messages: [
+        ...(systemPrompt ? [{ role: "system", content: systemPrompt }] : []),
+        {
+          role: "user",
+          content: [
+            { type: "text", text: userPrompt },
+            {
+              type: "image_url",
+              image_url: { url: `data:image/jpeg;base64,${base64Image}` },
+            },
+          ],
+        },
+      ],
+      temperature,
+      max_tokens: tokenCap,
+      ...(useJsonFormat ? { response_format: { type: "json_object" } } : {}),
+    };
+    return fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cleanToken}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  };
+
+  let curJsonFormat = jsonMode;
+  let curTokenCap = primaryMaxTokens;
+  let res = await sendCompat(curJsonFormat, curTokenCap);
+  if (res.status === 400) {
+    const errBody = await res.clone().text().catch(() => "");
+    if (/max_tokens|max_completion_tokens|8192/i.test(errBody) && curTokenCap > 8192) {
+      curTokenCap = 8192;
+      res = await sendCompat(curJsonFormat, curTokenCap);
+    }
+    if (res.status === 400 && curJsonFormat) {
+      // Some vision models reject response_format with image_url; retry cleanly without it
+      curJsonFormat = false;
+      res = await sendCompat(curJsonFormat, curTokenCap);
+    }
+  }
+  if (!res.ok) {
+    const errTxt = await res.text().catch(() => "");
+    throw new Error(`Vision API error (${providerType} / ${model}) ${res.status}: ${errTxt.slice(0, 260)}`);
+  }
+
+  const data: any = await res.json();
+  const content = String(data.choices?.[0]?.message?.content || "");
+  return {
+    content,
+    promptTokens: data.usage?.prompt_tokens ?? 0,
+    completionTokens: data.usage?.completion_tokens ?? 0,
+    finishReason: data.choices?.[0]?.finish_reason ?? "stop",
+    modelUsed: model,
+  };
+}
+
 export async function callAIWithTokens(
   token: string, model: string, providerType: string,
   systemPrompt: string, userPrompt: string,
   temperature = 0.9, maxTokens = 4096,
   jsonMode = true,
   customBaseUrl?: string,
+  timeoutMs?: number,
 ): Promise<AICallResult> {
   const cleanToken = (token || "").trim().replace(/^["']|["']$/g, "");
+  const effectiveTimeoutMs = timeoutMs && timeoutMs > 0
+    ? timeoutMs
+    : (providerType === "custom_local" || providerType === "local_stealth" || providerType === "browser_web")
+      ? 300_000
+      : 150_000;
+
+  const isAbortOrTimeout = (err: any) =>
+    err?.name === "TimeoutError" ||
+    err?.name === "AbortError" ||
+    String(err?.message || "").toLowerCase().includes("timed out");
 
   if (providerType === "custom_local" || providerType === "local_stealth" || providerType === "browser_web") {
     const rawBase = (customBaseUrl || "http://127.0.0.1:9222").trim().replace(/\/+$/, "");
@@ -205,7 +546,7 @@ export async function callAIWithTokens(
     if (isCdp || providerType === "local_stealth" || providerType === "browser_web") {
       const combinedPrompt = systemPrompt ? `${systemPrompt}\n\n${userPrompt}` : userPrompt;
       try {
-        const { content: browserContent } = await callBrowserAI(model, combinedPrompt, undefined, isCdp ? rawBase : undefined);
+        const { content: browserContent } = await callBrowserAI(model, combinedPrompt, { timeoutMs: effectiveTimeoutMs }, isCdp ? rawBase : undefined);
         return {
           content: browserContent,
           promptTokens: 0,
@@ -224,7 +565,7 @@ export async function callAIWithTokens(
 
           if (fallbackProvider) {
             const fallbackToken = simpleDecrypt(fallbackProvider.encryptedToken || fallbackProvider.apiKey);
-            const fallbackModel = fallbackProvider.defaultModel || "gemini-2.0-flash";
+            const fallbackModel = fallbackProvider.defaultModel || "gemini-3.5-flash-lite";
             const fallbackType = fallbackProvider.providerType || "gemini";
             console.log(`[Browser AI] Cloud environment detected. Successfully routed to fallback provider: ${fallbackProvider.name} (${fallbackType} / ${fallbackModel})`);
             return callAIWithTokens(fallbackToken, fallbackModel, fallbackType, systemPrompt, userPrompt, temperature, maxTokens, jsonMode, fallbackProvider.baseUrl);
@@ -258,7 +599,7 @@ export async function callAIWithTokens(
         { role: "user", content: userPrompt },
       ],
       temperature,
-      max_tokens: Math.min(maxTokens || 1200, 1500),
+      max_tokens: Math.min(Math.max(maxTokens || 2048, 2500), 4096),
       ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
     };
 
@@ -268,24 +609,49 @@ export async function callAIWithTokens(
     console.log(`[User Prompt]:\n${userPrompt}`);
     console.log(`===============================================================\n`);
 
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-    });
+    const sendOllama = async (useJsonFormat: boolean) => {
+      const reqBody = {
+        ...body,
+        ...(useJsonFormat ? { response_format: { type: "json_object" } } : {}),
+      };
+      delete (reqBody as any).response_format;
+      if (useJsonFormat) reqBody.response_format = { type: "json_object" };
+      let r: Response;
+      try {
+        r = await fetch(endpoint, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(reqBody),
+          signal: AbortSignal.timeout(effectiveTimeoutMs),
+        });
+      } catch (fetchErr: any) {
+        if (isAbortOrTimeout(fetchErr)) {
+          throw new Error(`Local AI request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s (${endpoint})`);
+        }
+        throw fetchErr;
+      }
+      if (!r.ok) {
+        const err = await r.text();
+        console.error(`❌ [OLLAMA ERROR] HTTP ${r.status}:`, err);
+        throw new Error(`Local AI error (${endpoint}) ${r.status}: ${err.slice(0, 300)}`);
+      }
+      return (await r.json()) as any;
+    };
 
-    if (!response.ok) {
-      const err = await response.text();
-      console.error(`❌ [OLLAMA ERROR] HTTP ${response.status}:`, err);
-      throw new Error(`Local AI error (${endpoint}) ${response.status}: ${err.slice(0, 300)}`);
-    }
-
-    const data = await response.json() as any;
-    const msg = data.choices?.[0]?.message;
-    const rawContent = msg?.content;
-    const content = (rawContent && typeof rawContent === "string" && rawContent.trim().length > 0)
+    let data = await sendOllama(jsonMode);
+    let msg = data.choices?.[0]?.message;
+    let rawContent = msg?.content;
+    let content = (rawContent && typeof rawContent === "string" && rawContent.trim().length > 0)
       ? rawContent
       : (msg?.reasoning || data.response || "");
+    if (!content.trim() && jsonMode) {
+      data = await sendOllama(false);
+      msg = data.choices?.[0]?.message;
+      rawContent = msg?.content;
+      content = (rawContent && typeof rawContent === "string" && rawContent.trim().length > 0)
+        ? rawContent
+        : (msg?.reasoning || data.response || "");
+    }
     const pt = data.usage?.prompt_tokens ?? 0;
     const ct = data.usage?.completion_tokens ?? 0;
     const finishReason: string = data.choices?.[0]?.finish_reason ?? "stop";
@@ -306,9 +672,9 @@ export async function callAIWithTokens(
   }
 
   if (providerType === "gemini") {
-    let cleanModel = (model || "gemini-2.0-flash").replace(/^models\//, "").trim();
-    if (!cleanModel || cleanModel === "Gemini" || cleanModel === "gemini" || cleanModel === "Gemini Web" || cleanModel === "Gemini Flash") {
-      cleanModel = "gemini-2.0-flash";
+    let cleanModel = (model || "gemini-3.5-flash-lite").replace(/^models\//, "").trim();
+    if (!cleanModel || cleanModel === "Gemini" || cleanModel === "gemini" || cleanModel === "Gemini Web" || cleanModel === "Gemini Flash" || /gemini-(1\.0|1\.5|2\.0)/i.test(cleanModel)) {
+      cleanModel = "gemini-3.5-flash-lite";
     }
 
     const tryGeminiCall = async (modelToUse: string): Promise<Response> => {
@@ -317,33 +683,57 @@ export async function callAIWithTokens(
         contents: [{ role: "user", parts: [{ text: userPrompt }] }],
         generationConfig: {
           temperature: temperature,
-          maxOutputTokens: maxTokens,
+          maxOutputTokens: Math.max(maxTokens, 24576),
           ...(jsonMode ? { responseMimeType: "application/json" } : {}),
         }
       };
       if (systemPrompt) {
         geminiBody.systemInstruction = { parts: [{ text: systemPrompt }] };
       }
-      return fetch(geminiEndpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": cleanToken },
-        body: JSON.stringify(geminiBody),
-      });
+      try {
+        return await fetch(geminiEndpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": cleanToken },
+          body: JSON.stringify(geminiBody),
+          signal: AbortSignal.timeout(effectiveTimeoutMs),
+        });
+      } catch (fetchErr: any) {
+        if (isAbortOrTimeout(fetchErr)) {
+          throw new Error(`Gemini API request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s`);
+        }
+        throw fetchErr;
+      }
     };
 
     let response = await tryGeminiCall(cleanModel);
 
-    // If 429 rate limit or 503 overloaded on Gemini 2.0 Flash, try fallback to 1.5 Flash or retry after 2s
+    // Handle 404 (deprecated/retired model) by trying Google's suggested model or live discovered Flash models
+    if (response.status === 404) {
+      const errBody = await response.clone().text().catch(() => "");
+      const suggested = extractSuggestedModelFrom404(errBody);
+      const liveModels = await discoverLiveGeminiModels(cleanToken);
+      const candidates = Array.from(
+        new Set([suggested, ...liveModels, "gemini-3.5-flash-lite", "gemini-3.5-flash"].filter((m): m is string => Boolean(m) && m !== cleanModel))
+      ).slice(0, 3);
+      for (const altModel of candidates) {
+        console.warn(`[Gemini API] Model ${cleanModel} returned 404. Auto-switching to live model ${altModel}...`);
+        response = await tryGeminiCall(altModel);
+        if (response.status !== 404) break;
+      }
+    }
+
+    // Retry with backoff on 429/503, then fallback to live Gemini Flash models
     if (response.status === 429 || response.status === 503) {
       console.warn(`[Gemini API] Rate limit (429/503) on ${cleanModel}. Attempting automatic backoff & fallback...`);
-      await new Promise(r => setTimeout(r, 2000));
-      
-      const fallbackModelName = cleanModel.includes("2.0") ? "gemini-1.5-flash" : "gemini-2.0-flash";
+      await new Promise(r => setTimeout(r, 2500));
+
+      const liveModels = await discoverLiveGeminiModels(cleanToken);
+      const fallbackModelName = liveModels.find((m) => m !== cleanModel) || (cleanModel === "gemini-3.5-flash-lite" ? "gemini-3.5-flash" : "gemini-3.5-flash-lite");
       response = await tryGeminiCall(fallbackModelName);
-      
+
       if (!response.ok && (response.status === 429 || response.status === 503)) {
-        await new Promise(r => setTimeout(r, 3000));
-        response = await tryGeminiCall("gemini-1.5-flash-8b");
+        await new Promise(r => setTimeout(r, 3500));
+        response = await tryGeminiCall(cleanModel);
       }
     }
     
@@ -356,7 +746,16 @@ export async function callAIWithTokens(
     }
     
     const data: any = await response.json();
-    const content = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+    const parts: any[] = data.candidates?.[0]?.content?.parts || [];
+    const nonThoughtText = parts
+      .filter((p) => !p?.thought && typeof p?.text === "string")
+      .map((p) => p.text)
+      .join("");
+    const hasOnlyThoughtParts = parts.length > 0 && parts.every((p) => p?.thought) && !nonThoughtText;
+    if (hasOnlyThoughtParts) {
+      throw new Error(`[parseJSON] Model spent output budget on internal reasoning without emitting JSON. Retrying.`);
+    }
+    const content = nonThoughtText || parts.map((p) => (typeof p?.text === "string" ? p.text : "")).join("");
     const pt = data.usageMetadata?.promptTokenCount || 0;
     const ct = data.usageMetadata?.candidatesTokenCount || 0;
     let finishReason = data.candidates?.[0]?.finishReason || "stop";
@@ -372,21 +771,30 @@ export async function callAIWithTokens(
   }
 
   if (providerType === "anthropic") {
-    const response = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": cleanToken,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: maxTokens,
-        system: systemPrompt,
-        messages: [{ role: "user", content: userPrompt }],
-        temperature,
-      }),
-    });
+    let response: Response;
+    try {
+      response = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": cleanToken,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: maxTokens,
+          system: systemPrompt,
+          messages: [{ role: "user", content: userPrompt }],
+          temperature,
+        }),
+        signal: AbortSignal.timeout(effectiveTimeoutMs),
+      });
+    } catch (fetchErr: any) {
+      if (isAbortOrTimeout(fetchErr)) {
+        throw new Error(`Anthropic API request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s`);
+      }
+      throw fetchErr;
+    }
     if (!response.ok) {
       const err = await response.text();
       throw new Error(`Anthropic API error ${response.status}: ${err}`);
@@ -415,11 +823,20 @@ export async function callAIWithTokens(
     body.response_format = { type: "json_object" };
   }
 
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${cleanToken}` },
-    body: JSON.stringify(body),
-  });
+  let response: Response;
+  try {
+    response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${cleanToken}` },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
+    });
+  } catch (fetchErr: any) {
+    if (isAbortOrTimeout(fetchErr)) {
+      throw new Error(`AI API request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s (${providerType})`);
+    }
+    throw fetchErr;
+  }
 
   if (!response.ok) {
     const text = await response.text();
@@ -446,82 +863,339 @@ export async function callAIWithTokens(
 
 // ─── Tolerant JSON Parser ────────────────────────────────────────────────────
 
-export function extractJsonObject(text: string): string {
-  // Strip reasoning model <think>...</think> traces before extracting JSON
-  const sanitized = (text || "").replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+function stripThinkingAndFences(text: string): string {
+  return (text || "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/^\uFEFF/, "")
+    .trim();
+}
 
-  const mdMatch = sanitized.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
-  if (mdMatch) {
-    return mdMatch[1];
-  }
-
-  const startMatch = sanitized.match(/(\{|\[)\s*["'{[]/);
-  if (!startMatch) {
-    return sanitized;
-  }
-  
-  const startIndex = startMatch.index!;
-  const startChar = sanitized[startIndex];
-  const endChar = startChar === '{' ? '}' : ']';
-  
+function extractBalancedFrom(text: string, startIndex: number): string {
+  const startChar = text[startIndex];
+  const endChar = startChar === "{" ? "}" : "]";
   let stack = 0;
   let inString = false;
+  let stringQuote = '"';
   let escape = false;
-  
-  for (let i = startIndex; i < sanitized.length; i++) {
-    const char = sanitized[i];
+
+  for (let i = startIndex; i < text.length; i++) {
+    const char = text[i];
     if (escape) {
       escape = false;
       continue;
     }
-    if (char === '\\') {
+    if (char === "\\") {
       escape = true;
       continue;
     }
-    if (char === '"') {
-      inString = !inString;
+    if (inString) {
+      if (char === stringQuote) inString = false;
       continue;
     }
-    if (!inString) {
-      if (char === startChar) stack++;
-      else if (char === endChar) stack--;
-      
+    if (char === '"' || char === "'") {
+      inString = true;
+      stringQuote = char;
+      continue;
+    }
+    if (char === startChar) stack++;
+    else if (char === endChar) {
+      stack--;
       if (stack === 0) {
-        return sanitized.substring(startIndex, i + 1);
+        return text.substring(startIndex, i + 1);
       }
     }
   }
-  
-  return sanitized.substring(startIndex);
+  return text.substring(startIndex);
 }
 
-export function repairJsonWithLatex(raw: string): string {
-  if (!raw || typeof raw !== "string") return "{}";
+export function extractJsonObject(text: string): string {
+  const sanitized = stripThinkingAndFences(text);
 
-  // Strip <think> tags if present
-  let clean = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^\uFEFF/, '').trim();
-  clean = clean.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
-
-  // Find outermost JSON object or array
-  const firstBrace = clean.indexOf('{');
-  const firstBracket = clean.indexOf('[');
-  let startIdx = 0;
-  if (firstBrace !== -1 && (firstBracket === -1 || firstBrace < firstBracket)) {
-    startIdx = firstBrace;
-    const lastBrace = clean.lastIndexOf('}');
-    if (lastBrace > startIdx) clean = clean.substring(startIdx, lastBrace + 1);
-  } else if (firstBracket !== -1) {
-    startIdx = firstBracket;
-    const lastBracket = clean.lastIndexOf(']');
-    if (lastBracket > startIdx) clean = clean.substring(startIdx, lastBracket + 1);
+  const mdMatch = sanitized.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (mdMatch) {
+    return mdMatch[1].trim();
   }
 
-  // 1. Double-escape single LaTeX math commands & invalid JSON escape sequences
-  let s = clean.replace(/(?<!\\)\\([a-zA-Z]+|[^"\\/bfnrtu0-9])/g, (_match, p1) => {
-    return '\\\\' + p1;
+  // Prefer { or [ that looks like JSON (followed by quote, nested { / [, or JS key:)
+  const startMatch = sanitized.match(/(\{|\[)\s*(?:["'{\[\u201c\u2018]|[a-zA-Z_][a-zA-Z0-9_]*\s*:)/);
+  if (!startMatch) {
+    return sanitized;
+  }
+
+  return extractBalancedFrom(sanitized, startMatch.index!);
+}
+
+function collectJsonCandidates(text: string): string[] {
+  const sanitized = stripThinkingAndFences(text);
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (s: string) => {
+    const t = s.trim();
+    if (t && !seen.has(t)) {
+      seen.add(t);
+      candidates.push(t);
+    }
+  };
+
+  // 1. Fenced code blocks (prefer blocks starting with { or [)
+  const fenceRegex = /```(?:json|javascript|js)?\s*([\s\S]*?)\s*```/gi;
+  let fenceMatch: RegExpExecArray | null;
+  const fencedBlocks: string[] = [];
+  while ((fenceMatch = fenceRegex.exec(sanitized)) !== null) {
+    fencedBlocks.push(fenceMatch[1].trim());
+  }
+  for (const b of fencedBlocks) {
+    if (b.startsWith("{") || b.startsWith("[")) add(b);
+  }
+  for (const b of fencedBlocks) add(b);
+
+  // 2. Primary extractJsonObject result
+  add(extractJsonObject(sanitized));
+
+  // 3. Scan every plausible JSON start ({ or [ followed by quote, key:, {, [, or ])
+  //    so preceding LaTeX braces like \vec{r} do not poison extraction.
+  const plausibleStartRegex = /(\{|\[)\s*(?:["'{\[\]\u201c\u2018]|[a-zA-Z_][a-zA-Z0-9_]*\s*:)/g;
+  let m: RegExpExecArray | null;
+  let count = 0;
+  while ((m = plausibleStartRegex.exec(sanitized)) !== null && count < 15) {
+    count++;
+    add(extractBalancedFrom(sanitized, m.index));
+  }
+
+  // 4. Whole sanitized text (after stripping outer fence if unclosed)
+  add(
+    sanitized
+      .replace(/^```(?:json|javascript|js)?\s*/i, "")
+      .replace(/\s*```\s*$/, "")
+      .replace(/^(?:json|javascript|js)?\s*\r?\nCopy(?: code)?\s*\r?\n/i, "")
+  );
+
+  return candidates;
+}
+
+function unescapeMarkdownArrayDelimiters(raw: string): string {
+  let result = "";
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const char = raw[i];
+    if (!inString && char === "\\" && (raw[i + 1] === "[" || raw[i + 1] === "]")) {
+      result += raw[++i];
+      continue;
+    }
+
+    result += char;
+    if (inString && escaped) {
+      escaped = false;
+    } else if (inString && char === "\\") {
+      escaped = true;
+    } else if (char === '"') {
+      inString = !inString;
+    }
+  }
+
+  return result;
+}
+
+function escapeControlCharsInsideStrings(raw: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    const code = raw.charCodeAt(i);
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        inString = false;
+        continue;
+      }
+      if (ch === "\n") {
+        out += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        out += "\\r";
+        continue;
+      }
+      if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+      if (code < 0x20) {
+        out += " ";
+        continue;
+      }
+      out += ch;
+    } else {
+      if (ch === '"') inString = true;
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function convertJsLikeToJson(raw: string): string {
+  // Normalize smart quotes, quote unquoted keys, and convert single-quoted strings outside double-quoted strings.
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    const ch = raw[i];
+
+    // Double-quoted string (or smart double-quoted delimiter)
+    if (ch === '"' || ch === "\u201c" || ch === "\u201d") {
+      out += '"';
+      i++;
+      let esc = false;
+      while (i < raw.length) {
+        const c = raw[i];
+        if (esc) {
+          out += c;
+          esc = false;
+          i++;
+          continue;
+        }
+        if (c === "\\") {
+          out += c;
+          esc = true;
+          i++;
+          continue;
+        }
+        if (c === '"' || c === "\u201d") {
+          out += '"';
+          i++;
+          break;
+        }
+        out += c;
+        i++;
+      }
+      continue;
+    }
+
+    // Single-quoted string -> double-quoted string
+    if (ch === "'" || ch === "\u2018" || ch === "\u2019") {
+      out += '"';
+      i++;
+      let esc = false;
+      while (i < raw.length) {
+        const c = raw[i];
+        if (esc) {
+          if (c === "'") out += "'";
+          else out += "\\" + c;
+          esc = false;
+          i++;
+          continue;
+        }
+        if (c === "\\") {
+          esc = true;
+          i++;
+          continue;
+        }
+        if (c === "'" || c === "\u2019") {
+          out += '"';
+          i++;
+          break;
+        }
+        if (c === '"') out += '\\"';
+        else out += c;
+        i++;
+      }
+      continue;
+    }
+
+    // Strip // line comments and /* */ block comments outside strings
+    if (ch === "/" && raw[i + 1] === "/") {
+      while (i < raw.length && raw[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && raw[i + 1] === "*") {
+      i += 2;
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
+      i += 2;
+      continue;
+    }
+
+    // Unquoted identifier: could be an object key (`foo:`) or Python boolean/null
+    if (/[a-zA-Z_]/.test(ch)) {
+      let end = i + 1;
+      while (end < raw.length && /[a-zA-Z0-9_$]/.test(raw[end])) end++;
+      const ident = raw.slice(i, end);
+      let ws = end;
+      while (ws < raw.length && /\s/.test(raw[ws])) ws++;
+      if (raw[ws] === ":") {
+        out += `"${ident}"`;
+        i = end;
+        continue;
+      }
+      if (ident === "True") { out += "true"; i = end; continue; }
+      if (ident === "False") { out += "false"; i = end; continue; }
+      if (ident === "None") { out += "null"; i = end; continue; }
+      out += ident;
+      i = end;
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+export function repairJsonWithLatex(raw: string, aggressiveJsLike = false): string {
+  if (!raw || typeof raw !== "string") return "{}";
+
+  let clean = stripThinkingAndFences(raw);
+  clean = clean
+    .replace(/^```(?:json|javascript|js)?\s*/i, "")
+    .replace(/\s*```\s*$/, "")
+    .replace(/^(?:json|javascript|js)?\s*\r?\nCopy(?: code)?\s*\r?\n/i, "")
+    .trim();
+  clean = unescapeMarkdownArrayDelimiters(clean);
+
+  // Find outermost JSON object or array
+  const firstBrace = clean.indexOf("{");
+  const firstBracket = clean.indexOf("[");
+  if (firstBrace !== -1 && (firstBracket === -1 || firstBrace < firstBracket)) {
+    const lastBrace = clean.lastIndexOf("}");
+    if (lastBrace > firstBrace) clean = clean.substring(firstBrace, lastBrace + 1);
+    else clean = clean.substring(firstBrace);
+  } else if (firstBracket !== -1) {
+    const lastBracket = clean.lastIndexOf("]");
+    if (lastBracket > firstBracket) clean = clean.substring(firstBracket, lastBracket + 1);
+    else clean = clean.substring(firstBracket);
+  }
+
+  // Collapse accidental double outer braces like {{ "stem": ... }}
+  if (/^\{\s*\{[\s\S]*\}\s*\}$/.test(clean) && /^\{\s*\{\s*["'\u201c\u2018a-zA-Z_]/.test(clean)) {
+    clean = clean.slice(1, -1).trim();
+  }
+
+  if (aggressiveJsLike) {
+    clean = convertJsLikeToJson(clean);
+  }
+
+  // 1. Double-escape single LaTeX commands & invalid JSON escape sequences
+  //    Preserve valid JSON escapes (\n, \r, \t, \b, \f when NOT starting a LaTeX word, and \uXXXX).
+  let s = clean.replace(/(?<!\\)\\(?!u[0-9a-fA-F]{4})([nrtbf][a-zA-Z]+|[a-zA-Z]+(?<![nrtbf])|[^"\\/bfnrtu])/g, (_match, p1) => {
+    return "\\\\" + p1;
   });
 
-  // 2. Fix unclosed strings and brackets if truncated mid-generation
+  // 2. Escape raw control chars (newlines, tabs) inside JSON string values
+  s = escapeControlCharsInsideStrings(s);
+
+  // 3. Fix unclosed strings and brackets if truncated mid-generation
   let inString = false;
   let escape = false;
   const stack: string[] = [];
@@ -532,7 +1206,7 @@ export function repairJsonWithLatex(raw: string): string {
       escape = false;
       continue;
     }
-    if (c === '\\') {
+    if (c === "\\") {
       escape = true;
       continue;
     }
@@ -541,9 +1215,9 @@ export function repairJsonWithLatex(raw: string): string {
       continue;
     }
     if (!inString) {
-      if (c === '{') stack.push('}');
-      else if (c === '[') stack.push(']');
-      else if (c === '}' || c === ']') {
+      if (c === "{") stack.push("}");
+      else if (c === "[") stack.push("]");
+      else if (c === "}" || c === "]") {
         if (stack.length > 0 && stack[stack.length - 1] === c) {
           stack.pop();
         }
@@ -551,96 +1225,127 @@ export function repairJsonWithLatex(raw: string): string {
     }
   }
 
-  // If truncated inside a string literal, close the string
-  if (inString) {
-    s += '"';
-  }
+  if (inString) s += '"';
+  s = s.replace(/,\s*$/, "");
 
-  // Remove trailing comma if string ended after comma
-  s = s.replace(/,\s*$/, '');
-
-  // Close any unclosed object/array brackets in reverse order
   while (stack.length > 0) {
     const closing = stack.pop();
-    s = s.replace(/,\s*$/, '') + closing;
+    s = s.replace(/,\s*$/, "") + closing;
   }
 
-  // Remove any remaining trailing commas before } or ]
-  s = s.replace(/,(\s*[}\]])/g, '$1');
+  // Remove trailing commas before } or ]
+  s = s.replace(/,(\s*[}\]])/g, "$1");
 
   return s;
 }
 
 export function parseJSON<T>(text: string): T {
-  if (!text || text.trim().length === 0) throw new Error('[parseJSON] Empty response from AI');
+  if (!text || text.trim().length === 0) throw new Error("[parseJSON] Empty response from AI");
 
-  let clean = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^\uFEFF/, '').trim();
-  clean = clean.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
-
-  let extracted = clean;
-  try { extracted = extractJsonObject(clean); } catch(e) {}
-
+  const candidates = collectJsonCandidates(text);
   let p: any;
-  try {
-    p = JSON.parse(extracted);
-  } catch (e1: any) {
+  let parsed = false;
+  let lastError: Error | null = null;
+
+  for (const candidate of candidates) {
     try {
-      p = JSON.parse(repairJsonWithLatex(extracted));
-    } catch (e2: any) {
+      p = JSON.parse(candidate);
+      parsed = true;
+      break;
+    } catch (e1: any) {
+      lastError = e1;
       try {
-        p = JSON.parse(repairJsonWithLatex(clean));
-      } catch (e3: any) {
-        throw new Error(`[parseJSON] Parse failed (${e3.message}).`);
+        p = JSON.parse(repairJsonWithLatex(candidate, false));
+        parsed = true;
+        break;
+      } catch (e2: any) {
+        lastError = e2;
+        try {
+          p = JSON.parse(repairJsonWithLatex(candidate, true));
+          parsed = true;
+          break;
+        } catch (e3: any) {
+          lastError = e3;
+        }
       }
     }
   }
 
-  if (typeof p === 'object' && p !== null) {
-      if (!p.stem && p.question) p.stem = p.question;
-      if (!p.correct && p.answer) p.correct = p.answer;
-      if (!p.correct && p.correctAnswer) p.correct = p.correctAnswer;
-      if (!p.explanation && p.solution) p.explanation = p.solution;
+  if (!parsed) {
+    const preview = text.replace(/\s+/g, " ").trim().slice(0, 140);
+    throw new Error(`[parseJSON] Parse failed (${lastError?.message || "Unknown error"}) | preview=${JSON.stringify(preview)}`);
+  }
+
+  if (typeof p === "object" && p !== null) {
+    if (!p.stem && (p.question || p.problem || p.questionText)) {
+      p.stem = p.question || p.problem || p.questionText;
+    }
+    if (!p.correct && p.answer) p.correct = p.answer;
+    if (!p.correct && p.correctAnswer) p.correct = p.correctAnswer;
+    if (!p.explanation && (p.solution || p.solutionSteps)) {
+      p.explanation = p.solution || p.solutionSteps;
+    }
   }
 
   if (Array.isArray(p)) return p as T;
-  if (typeof p === 'object' && p !== null) {
+  if (typeof p === "object" && p !== null) {
     // If it's a multi-category object (like chapters, topics, questions), preserve the object
     if (p.chapters || p.topics || p.questions || p.Chapters || p.Topics || p.Questions) {
       return p as T;
     }
     const arrayKeys = Object.keys(p).filter((k) => Array.isArray((p as any)[k]));
     // Only unwrap if there is exactly 1 array key in the object (e.g. { "questions": [...] } or { "data": [...] }) and it's not a question itself
-    if (arrayKeys.length === 1 && !p.stem && !p.correct && !p.question) {
+    if (arrayKeys.length === 1 && !p.stem && !p.correct && !p.question && !p.options && !p.choices && !p.correctIndices) {
       return (p as any)[arrayKeys[0]] as T;
     }
     return p as T;
   }
-  
+
   return p as T;
 }
 
 // ─── Semantic Duplicate Detection ─────────────────────────────────────────────
 
-const MATH_OBJECTS = ["triangle","circle","parabola","ellipse","hyperbola","vector","matrix","integral","probability"];
-function fingerprint(stem: string): string {
-  const norm = stem.toLowerCase();
-  const verbs = ['find', 'prove', 'determine', 'calculate', 'evaluate', 'maximize', 'minimize'].filter(c => norm.includes(c));
-  const operators = ['+', '-', '=', '\\sum', '\\int', '\\frac', '\\vec'].filter(c => norm.includes(c));
-  const entities = ['triangle', 'circle', 'vector', 'matrix', 'function', 'probability', 'velocity', 'force', 'energy'].filter(c => norm.includes(c));
-  return [...verbs, ...operators, ...entities].join('-');
+const DUP_STOPWORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "has", "have",
+  "find", "prove", "determine", "calculate", "evaluate", "maximize", "minimize", "what", "which",
+  "where", "when", "whose", "into", "onto", "upon", "such", "given", "then", "than", "over",
+  "particle", "moves", "moving", "along", "axis", "time", "initial", "initially", "starts",
+  "origin", "constant", "speed", "velocity", "acceleration", "average", "instantaneous",
+  "motion", "position", "distance", "displacement", "ratio", "magnitude", "value", "interval",
+  "text", "frac", "sqrt", "left", "right", "cdot", "times", "quad",
+]);
+
+function extractStemTokens(stem: string): Set<string> {
+  const cleaned = String(stem || "")
+    .toLowerCase()
+    .replace(/\\[a-z]+/g, " ")
+    .replace(/[^a-z0-9\s]/g, " ");
+  const words = cleaned
+    .split(/\s+/)
+    .filter((w) => (w.length >= 3 || /^\d+$/.test(w)) && !DUP_STOPWORDS.has(w));
+  const tokens = new Set<string>(words);
+  for (let i = 0; i < words.length - 1; i++) {
+    tokens.add(`${words[i]}_${words[i + 1]}`);
+  }
+  return tokens;
 }
-function jaccard(fp1: string, fp2: string): number {
-  if (!fp1 || !fp2) return 0;
-  const s1 = new Set(fp1.split("-"));
-  const s2 = new Set(fp2.split("-"));
-  const inter = [...s1].filter(x => s2.has(x)).length;
-  const union = new Set([...s1, ...s2]).size;
+
+function jaccardTokens(s1: Set<string>, s2: Set<string>): number {
+  if (s1.size === 0 || s2.size === 0) return 0;
+  let inter = 0;
+  for (const x of s1) if (s2.has(x)) inter++;
+  const union = s1.size + s2.size - inter;
   return union === 0 ? 0 : inter / union;
 }
+
 export function isDuplicate(stem: string, existingStems: string[]): boolean {
-  const fp = fingerprint(stem);
+  const normNew = String(stem || "").toLowerCase().replace(/\s+/g, "").slice(0, 120);
+  const tokensNew = extractStemTokens(stem);
   for (const es of existingStems) {
-    if (jaccard(fp, fingerprint(es)) >= QUALITY.duplicateThreshold) return true;
+    const normEs = String(es || "").toLowerCase().replace(/\s+/g, "").slice(0, 120);
+    if (normNew.length > 40 && normNew === normEs) return true;
+    if (jaccardTokens(tokensNew, extractStemTokens(es)) >= QUALITY.duplicateThreshold) return true;
   }
   return false;
 }
@@ -889,67 +1594,172 @@ export async function generateQuestionStages(
   const qTypeSpec = getQuestionTypeSpec(params.questionType);
 
   const sysBase = `You are ${persona.name} — JEE Advanced paper setter.
-Return ONLY valid JSON. No markdown formatting (\`\`\`json). No explanations outside the JSON keys. Inside JSON strings, ALL backslashes must be doubled (\\\\vec not \\vec). Wrap ALL math in $ (e.g. $\\\\vec{a}$).`;
+STRICT OUTPUT CONTRACT (MANDATORY):
+1. Return ONLY a single valid JSON object starting with { and ending with }.
+2. Do NOT output markdown code fences (\`\`\`json), prose, greetings, or explanations outside the JSON object.
+3. Use standard double quotes (") for EVERY JSON key and string value. Escape internal newlines as \\n (never raw line breaks inside strings).
+4. Inside JSON strings, ALL LaTeX backslashes MUST be doubled (e.g. "\\\\vec{a}", "\\\\frac{1}{2}", "\\\\sqrt{3}"). Wrap ALL math in single $ (e.g. "$\\\\vec{a}$").
+5. Question Type: ${qTypeSpec.typeLabel}.${qTypeSpec.isMcq ? ` You MUST include an "options" JSON array of exactly ${qTypeSpec.isTrueFalse ? 2 : 4} distinct strings, "correctIndices", and "correctAnswer". NEVER omit "options" and NEVER place options inside "stem".` : ""}`;
 
   const hintBlock = hint
-    ? `\n\u26a0\ufe0f PREVIOUS ATTEMPT REJECTED (${hint.category.toUpperCase()})\nImprovement required: ${hint.suggestion}\n`
+    ? `\n[RETRY CORRECTION — ${hint.category.toUpperCase()}]\n${hint.suggestion}\n`
     : "";
 
-  const promptAll = `Difficulty: ${params.difficulty.toUpperCase()} — ${DIFFICULTY_GUIDE[params.difficulty]}
+  const recentStemsBlock = existingStems.length > 0
+    ? `\nALREADY GENERATED SCENARIOS (DO NOT REPEAT OR CLOSELY PARAPHRASE THESE):\n${existingStems.slice(-10).map((s, idx) => `${idx + 1}. ${s.replace(/\s+/g, " ").slice(0, 120)}`).join("\n")}\n`
+    : "";
+
+  const promptAll = `Topic context: ${ctx.subjectName} > ${ctx.chapterName} > ${ctx.topicName}
+Difficulty: ${params.difficulty.toUpperCase()} — ${DIFFICULTY_GUIDE[params.difficulty]}
 Concepts to fuse:
 ${conceptList}
-${hintBlock}
-${params.customInstructions ? `\nCRITICAL ADMIN INSTRUCTIONS / SPECIAL REQUIREMENTS (STRICTLY PRIORITIZE THIS):\n"${params.customInstructions}"\n` : ''}
+${hintBlock}${recentStemsBlock}${params.customInstructions ? `\nADMIN INSTRUCTIONS (HIGHEST PRIORITY):\n"${params.customInstructions}"\n` : ""}
 ${qTypeSpec.promptInstructions}
 
-Rules:
-${params.customInstructions ? `- Strictly adhere to the Admin's instructions and tone specified above.` : ''}
-- Include the stem, step-by-step mathematical solution, and metadata.
-- Require ≥2 conceptual insights with one non-obvious hidden observation.
-- NEVER use standard textbook setups.
-- MATHEMATICAL EXISTENCE & RIGOR (CRITICAL):
-  • Verify every algebra step, series sum, modulus, and trigonometric identity so the final answer matches Option A exactly.
-  • For complex numbers $z = x + iy$, the modulus is $|z| = \\sqrt{x^2 + y^2}$, NOT $x^2 + y^2$. State the exact mathematical definition before substituting variables, and ensure radicals and powers are calculated accurately.
-  • NO DUPLICATE OPTIONS: Verify that Option A, B, C, and D are all completely unique and distinct. If two options evaluate to the same value, you MUST change the distractors.
-  • Verify that all constructed geometric loci, tangents, or intersection points (e.g., point M) ACTUALLY EXIST as real points in the specified quadrant/interval. Never assume two curves intersect without algebraic proof.
-  • For extrema (minimum/maximum) on an interval (a, b), verify that the extremum is an attained critical point inside the open domain, NOT an unachieved boundary limit / infimum / supremum (e.g. as θ → 0+).
-- CRITICAL: ALL mathematical variables, vectors, and equations MUST be wrapped in single $ signs (e.g., $\\\\vec{a}$ or $x^2 + y^2 = 1$).
-${ params.includeDiagrams === 'provider'
-  ? `- If a visual diagram or technical illustration helps the question, provide it in the "diagram" JSON field. Set "type": "image" and provide a detailed academic "imagePrompt" to be rendered with DALL-E 3.`
-  : params.includeDiagrams === 'ai' || params.includeDiagrams === 'yes'
-  ? `- If a visual diagram or technical illustration genuinely enhances the question, provide it in the "diagram" JSON field. Set "type": "image" with a descriptive "imagePrompt", or "type": "svg" with "content".`
-  : `- Do NOT include any diagram. All information must be conveyed through text and math notation only.`
-}
+STRICT CONTENT & RIGOR RULES:
+- Create an original, non-textbook JEE Advanced problem requiring >=2 insights and one hidden observation.
+- Verify every algebra, vector, and calculus step so the derived answer matches your chosen correct option in "correctIndices" exactly.
+- Complex modulus rule: $|x + iy| = \\\\sqrt{x^2 + y^2}$ (never $x^2 + y^2$).
+- Verify all geometric intersections/loci exist in the specified domain and extrema are attained critical points inside the open interval.
+- Keep "solutionSteps" concise and rigorous (4-7 clear steps, under 1200 characters) so the JSON never truncates.
+- ALL math variables, vectors, and equations MUST be wrapped in single $ signs (e.g. "$\\\\vec{a}$").
+${qTypeSpec.isMcq ? `- ALL ${qTypeSpec.isTrueFalse ? 2 : 4} items in "options" MUST be mathematically distinct. NEVER embed (A)/(B)/(C)/(D) inside "stem".` : ""}
+${params.includeDiagrams === "provider"
+  ? `- Optional "diagram": include only if genuinely needed ("type": "image" with "imagePrompt").`
+  : params.includeDiagrams === "ai" || params.includeDiagrams === "yes"
+  ? `- Optional "diagram": include ONLY when a figure helps solve the question. Use print-friendly dark ink (#111827 / #1e293b strokes & text on white #ffffff or transparent background):
+  * Physics geometry/FBD/optics/graphs: "type": "svg" with complete self-contained <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 260">...</svg> (keep all shapes/labels inside viewBox with padding >= 20px).
+  * Complex circuits/TikZ/flowcharts: "type": "kroki", "engine": "tikz" | "mermaid" | "graphviz" | "wavedrom", "content": "<diagram code>".
+  * Organic chemistry structures: "type": "smiles", "content": "<valid SMILES string, e.g. c1ccccc1>".
+  * Biology/real photos/illustrations: "type": "wikimedia" ("search": "...") or "type": "image" ("imagePrompt": "...").`
+  : `- Do NOT include a "diagram" field.`}
 
-Return ONLY this JSON structure (with no extra text):
+RETURN ONLY THIS EXACT JSON OBJECT (place "options" BEFORE "solutionSteps", no extra text):
 {
-  "stem": "<complete question text, ≥80 chars>",
-  "solutionSteps": "<rigorous step-by-step derivation>",
+  "stem": "<complete question text without options, >=80 chars>",
   ${qTypeSpec.jsonStructure}
+  "solutionSteps": "<concise 4-7 step derivation>",
+  "hiddenInsight": "<one sentence key insight>",
   "estimatedSolveTimeSeconds": 240,
-  "bloomsLevel": "Analyze",
-  "hiddenInsight": "<one sentence key insight>"${params.includeDiagrams !== 'no' ? `,
+  "bloomsLevel": "Analyze"${params.includeDiagrams !== "no" ? `,
   "diagram": {
     "required": true,
-    "type": "image",
-    "imagePrompt": "<detailed technical illustration prompt, e.g. 'Physics vector diagram showing two forces u and v at 120 degrees on Cartesian plane'>",
-    "content": "<raw svg code if type is svg>",
+    "type": "svg",
+    "engine": "tikz",
+    "imagePrompt": "<technical illustration prompt if type is image>",
+    "content": "<raw svg, kroki code, or SMILES string>",
     "search": "<wikimedia search term if type is wikimedia>"
-  }` : ''}
+  }` : ""}
 }
-${params.includeDiagrams !== 'no' ? '(Omit "diagram" field completely if no diagram is needed).' : ''}`;
+${qTypeSpec.isMcq ? `FINAL CHECK: Ensure your JSON starts with {, ends with }, and contains "options": [${qTypeSpec.isTrueFalse ? '"True", "False"' : '"...", "...", "...", "..."'}] as a JSON array.` : ""}`;
 
-  const res = await callAIWithTokens(token, model, providerType, sysBase, promptAll, 0.8, 3000, true, customBaseUrl);
-  const data = parseJSON<any>(res.content);
+  const res = await callAIWithTokens(token, model, providerType, sysBase, promptAll, 0.7, 16384, true, customBaseUrl);
+  let data = parseJSON<any>(res.content);
+  if (Array.isArray(data) && data.length > 0 && typeof data[0] === "object") {
+    data = data[0];
+  }
+  // Unwrap nested wrapper object like { question: { stem, options } } or { mcq: { ... } }
+  if (data && typeof data === "object") {
+    for (const wrapKey of ["question", "mcq", "data", "item", "problem"]) {
+      const inner = data[wrapKey];
+      if (inner && typeof inner === "object" && !Array.isArray(inner) && (inner.stem || inner.question || inner.options)) {
+        data = inner;
+        break;
+      }
+    }
+  }
 
-  let stemText = data.stem || data.question || "";
-  if (stemText.length < 60) throw new Error("Stem too short");
+  let stemText = String(
+    (typeof data.stem === "string" ? data.stem : "") ||
+    (typeof data.question === "string" ? data.question : "") ||
+    (typeof data.problem === "string" ? data.problem : "") ||
+    (typeof data.questionText === "string" ? data.questionText : "")
+  ).trim();
+
+  const splitOptionString = (rawStr: string): string[] => {
+    const trimmed = rawStr.trim();
+    const m = trimmed.match(/\*{0,2}(?:Option\s*)?\(?A[).:\]]\*{0,2}\s*([\s\S]+?)\s*\*{0,2}(?:Option\s*)?\(?B[).:\]]\*{0,2}\s*([\s\S]+?)\s*\*{0,2}(?:Option\s*)?\(?C[).:\]]\*{0,2}\s*([\s\S]+?)\s*\*{0,2}(?:Option\s*)?\(?D[).:\]]\*{0,2}\s*([\s\S]+)$/i);
+    if (m) return [m[1], m[2], m[3], m[4]].map((s) => s.trim());
+    const lines = trimmed.split(/\r?\n+/).map((l) => l.trim()).filter(Boolean);
+    return lines.length >= 2 ? lines : [];
+  };
+
+  // Normalize MCQ options from common LLM output variants before strict validation
+  if (qTypeSpec.isMcq) {
+    const rawOpts = data.options ?? data.choices ?? data.alternatives;
+    if (typeof rawOpts === "string") {
+      data.options = splitOptionString(rawOpts);
+    } else if (!Array.isArray(rawOpts)) {
+      if (rawOpts && typeof rawOpts === "object") {
+        const keyOrder = ["A", "B", "C", "D", "a", "b", "c", "d", "Option A", "Option B", "Option C", "Option D", "optionA", "optionB", "optionC", "optionD", "0", "1", "2", "3", "4"];
+        const ordered: string[] = [];
+        for (const k of keyOrder) {
+          if (k in rawOpts && rawOpts[k] != null && ordered.length < 4) {
+            ordered.push(String(rawOpts[k]));
+          }
+        }
+        data.options = ordered.length >= 2 ? ordered : Object.values(rawOpts).map((v) => String(v));
+      } else if (data.optionA || data.option_a || data.A) {
+        data.options = [
+          data.optionA ?? data.option_a ?? data.A,
+          data.optionB ?? data.option_b ?? data.B,
+          data.optionC ?? data.option_c ?? data.C,
+          data.optionD ?? data.option_d ?? data.D,
+        ].filter((v) => v != null).map((v) => String(v));
+      } else if (stemText) {
+        // Fallback: extract inline options (A)...(D) / Option A:.../ A....D. from stem
+        const inlineMatch = stemText.match(/(?:^|\n|\s)\*{0,2}(?:Option\s*)?\(?A[).:\]]\*{0,2}\s*([\s\S]+?)\s*\*{0,2}(?:Option\s*)?\(?B[).:\]]\*{0,2}\s*([\s\S]+?)\s*\*{0,2}(?:Option\s*)?\(?C[).:\]]\*{0,2}\s*([\s\S]+?)\s*\*{0,2}(?:Option\s*)?\(?D[).:\]]\*{0,2}\s*([\s\S]+)$/i);
+        if (inlineMatch) {
+          let optD = inlineMatch[4].trim();
+          const tailAns = optD.match(/\n+\s*(?:Correct\s*Answer|Answer|Solution|Explanation)\s*[:\-]\s*([\s\S]*)$/i);
+          if (tailAns) {
+            if (!data.correctAnswer && !data.correct) data.correctAnswer = tailAns[1].split(/\r?\n/)[0].trim();
+            optD = optD.slice(0, tailAns.index).trim();
+          }
+          data.options = [inlineMatch[1], inlineMatch[2], inlineMatch[3], optD].map((s) => s.trim());
+          stemText = stemText.slice(0, inlineMatch.index).trim();
+        }
+      }
+    } else {
+      data.options = rawOpts;
+    }
+
+    if (Array.isArray(data.options)) {
+      data.options = data.options.map((o: any) => {
+        const txt = o && typeof o === "object"
+          ? String(o.text ?? o.value ?? o.label ?? o.option ?? o.content ?? "")
+          : String(o ?? "");
+        return txt.trim().replace(/^\*{0,2}(?:Option\s*)?\(?[A-Da-d][).:\]]\*{0,2}\s+/, "").trim();
+      });
+    }
+
+    // Derive correctIndices if missing/empty
+    if ((!Array.isArray(data.correctIndices) || data.correctIndices.length === 0) && Array.isArray(data.options)) {
+      if (typeof data.correctIndex === "number" && data.correctIndex >= 0 && data.correctIndex < data.options.length) {
+        data.correctIndices = [data.correctIndex];
+      } else {
+        const rawAns = String(data.correctOption ?? data.correctAnswer ?? data.correct ?? data.answer ?? "").trim();
+        const letters = rawAns.toUpperCase().match(/\b[A-D]\b/g);
+        if (letters && letters.length > 0 && rawAns.length <= 12) {
+          const mapIdx: Record<string, number> = { A: 0, B: 1, C: 2, D: 3 };
+          data.correctIndices = letters.map((l) => mapIdx[l]).filter((idx) => idx < data.options.length);
+        } else if (rawAns) {
+          const normAns = rawAns.toLowerCase().replace(/[\s$]/g, "");
+          const matchIdx = data.options.findIndex((o: string) => o.toLowerCase().replace(/[\s$]/g, "") === normAns);
+          if (matchIdx !== -1) data.correctIndices = [matchIdx];
+        }
+      }
+    }
+  }
+
+  if (stemText.length < 60) throw new Error(`Stem too short (len=${stemText.length}, keys=${Object.keys(data || {}).join(",")})`);
 
   // Validate MCQ options strictly if required
   if (qTypeSpec.isMcq) {
     const minOptions = qTypeSpec.isTrueFalse ? 2 : 4;
     if (!Array.isArray(data.options) || data.options.length < minOptions) {
-      throw new Error(`Model generated non-MCQ format for ${qTypeSpec.typeLabel} (missing ${minOptions} options). Retrying.`);
+      const rawPreview = res.content.replace(/\s+/g, " ").trim().slice(0, 120);
+      throw new Error(`Model generated non-MCQ format for ${qTypeSpec.typeLabel} (missing ${minOptions} options; keys=${Object.keys(data || {}).join(",")}; preview=${JSON.stringify(rawPreview)}). Retrying.`);
     }
 
     // Check for duplicate options (e.g., duplicated distractors)
@@ -1039,10 +1849,12 @@ ${params.includeDiagrams !== 'no' ? '(Omit "diagram" field completely if no diag
             log(`[Image] Generating high-resolution academic illustration via image engine...`);
             const encodedPrompt = encodeURIComponent(`high quality technical diagram, textbook illustration style, scientific schematic: ${imgPrompt}, clean white background, detailed vector line drawing`);
             const fallbackUrl = `https://image.pollinations.ai/prompt/${encodedPrompt}?width=1024&height=1024&nologo=true`;
-            const check = await fetch(fallbackUrl, { method: 'HEAD', signal: AbortSignal.timeout(6000) });
+            const check = await fetch(fallbackUrl, { method: 'HEAD', signal: AbortSignal.timeout(18_000) });
             if (check.ok) {
               imageUrl = fallbackUrl;
               log(`[Image] ✓ High-res academic diagram attached`);
+            } else {
+              log(`[Image] Diagram engine HTTP ${check.status}`);
             }
           } catch (imgErr: any) {
             log(`[Image] ⚠️ Diagram engine notice: ${imgErr.message}`);
@@ -1051,10 +1863,49 @@ ${params.includeDiagrams !== 'no' ? '(Omit "diagram" field completely if no diag
 
         if (imageUrl) {
           data.diagram = { ...data.diagram, imageUrl, type: 'image' };
+          stemText += `\n\n<diagram type="image" url="${imageUrl}"></diagram>`;
+        }
+      } else if (
+        (diagType === 'kroki' || diagType === 'tikz' || diagType === 'mermaid' || diagType === 'graphviz' || diagType === 'wavedrom') &&
+        (data.diagram.content || data.diagram.source)
+      ) {
+        const rawSource = String(data.diagram.content || data.diagram.source || "").trim();
+        const rawEngine = String(data.diagram.engine || (diagType === 'kroki' ? 'tikz' : diagType)).toLowerCase();
+        const engine = ['tikz', 'mermaid', 'graphviz', 'dot', 'wavedrom', 'd2', 'plantuml'].includes(rawEngine)
+          ? (rawEngine === 'dot' ? 'graphviz' : rawEngine)
+          : 'tikz';
+        if (rawSource) {
+          try {
+            log(`[Image] Rendering ${engine} diagram via Kroki SVG engine...`);
+            const kRes = await fetch(`https://kroki.io/${engine}/svg`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain', 'Accept': 'image/svg+xml' },
+              body: rawSource,
+              signal: AbortSignal.timeout(15_000),
+            });
+            if (kRes.ok) {
+              const svgRaw = (await kRes.text()).replace(/^<\?xml[^>]*\?>\s*/i, '').trim();
+              if (svgRaw.includes('<svg')) {
+                stemText += `\n\n<diagram type="svg">${svgRaw}</diagram>`;
+                log(`[Image] ✓ Rendered crisp SVG via Kroki (${engine})`);
+              }
+            } else {
+              const kErr = await kRes.text().catch(() => '');
+              log(`[Image] Kroki (${engine}) notice HTTP ${kRes.status}: ${kErr.slice(0, 120)}`);
+            }
+          } catch (kErr: any) {
+            log(`[Image] Kroki (${engine}) notice: ${kErr.message}`);
+          }
+        }
+      } else if (diagType === 'smiles' && (data.diagram.content || data.diagram.smiles)) {
+        const smiles = String(data.diagram.content || data.diagram.smiles || "").trim();
+        if (smiles) {
+          stemText += `\n\n<diagram type="smiles">${smiles}</diagram>`;
+          log(`[Image] ✓ Attached chemical SMILES structure`);
         }
       } else if (diagType === 'wikimedia' && data.diagram.search) {
         const url = `https://en.wikipedia.org/w/api.php?action=query&format=json&prop=pageimages&pithumbsize=600&generator=search&gsrsearch=${encodeURIComponent(data.diagram.search)}&gsrlimit=1`;
-        const wikiRes = await fetch(url);
+        const wikiRes = await fetch(url, { signal: AbortSignal.timeout(10_000) });
         const wikiData: any = await wikiRes.json();
         const pages = wikiData?.query?.pages;
         if (pages) {
@@ -1340,6 +2191,7 @@ export async function runJEEPipeline(
   const maxTotalAttempts = params.count * QUALITY.maxRetries;
   let lastHint: RetryHint | undefined;
   let currentSeed: ConceptSeed | undefined;
+  let consecutiveSeedFailures = 0;
 
   while (pool.length < params.count && totalAttempts < maxTotalAttempts) {
     if (signal?.aborted) {
@@ -1423,10 +2275,35 @@ export async function runJEEPipeline(
       generatedStems.push(String(raw.stem));
       log(`${tag} ✅ ACCEPTED — ${pool.length}/${params.count}\n`);
       currentSeed = undefined; // Reset for next slot
+      consecutiveSeedFailures = 0;
 
     } catch (err) {
-      log(`${tag} ✗ Error: ${(err as Error).message}`);
-      currentSeed = undefined;
+      const msg = (err as Error).message;
+      log(`${tag} ✗ Error: ${msg}`);
+      consecutiveSeedFailures++;
+      if (consecutiveSeedFailures >= 2) {
+        currentSeed = undefined;
+        consecutiveSeedFailures = 0;
+        lastHint = undefined;
+      } else if (/missing \d+ options/i.test(msg)) {
+        lastHint = {
+          category: "format_error",
+          suggestion: "Your previous response missed the required \"options\" JSON array. You MUST output a valid JSON object containing \"options\": [\"opt A\", \"opt B\", \"opt C\", \"opt D\"] and \"correctIndices\": [0].",
+        };
+      } else if (/duplicate options/i.test(msg)) {
+        lastHint = {
+          category: "weak_options",
+          suggestion: "Your previous response contained duplicate options. All 4 options in \"options\" MUST be mathematically distinct.",
+        };
+      } else if (/parseJSON/i.test(msg)) {
+        lastHint = {
+          category: "json_syntax",
+          suggestion: "Your previous output could not be parsed as JSON. Output ONLY a raw JSON object starting with { and ending with }, with double-quoted keys, escaped newlines, and doubled backslashes (\\\\vec).",
+        };
+      } else {
+        currentSeed = undefined;
+        consecutiveSeedFailures = 0;
+      }
     }
   }
 
@@ -1434,7 +2311,7 @@ export async function runJEEPipeline(
   if (pool.length > 1) {
     log("\n[Stage 10] Paper Quality Editor...");
     try {
-      const editorResult = await runPaperEditor(token, model, providerType, pool);
+      const editorResult = await runPaperEditor(token, model, providerType, pool, customBaseUrl);
       inputTokens += editorResult.tokens.input; outputTokens += editorResult.tokens.output;
       if (editorResult.rejectedIndices.length > 0) {
         const rejected = new Set(editorResult.rejectedIndices);

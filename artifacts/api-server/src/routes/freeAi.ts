@@ -1,7 +1,8 @@
 import { Router, Request, Response } from "express";
 import { firestore, snapshotToArr } from "@workspace/db";
-import { simpleDecrypt } from "../lib/auth.js";
+import { requireAuth, simpleDecrypt } from "../lib/auth.js";
 import { callAIWithTokens } from "../lib/pipeline.js";
+import { verifyPlanBeforeAccess, consumeQuestionQuota, PlanAccessError } from "../lib/subscription.js";
 
 const router = Router();
 
@@ -50,8 +51,9 @@ router.get("/free-ai", (_req: Request, res: Response) => {
  * POST /api/free-ai
  * Public / Unauthenticated AI endpoint for chat and question generation.
  */
-router.post("/free-ai", async (req: Request, res: Response) => {
+router.post("/free-ai", requireAuth, async (req: Request, res: Response) => {
   try {
+    const caller = (req as any).user;
     const {
       type = "chat",
       message,
@@ -64,6 +66,12 @@ router.post("/free-ai", async (req: Request, res: Response) => {
       standard,
       model: requestedModel,
     } = req.body ?? {};
+
+    const planCheck = await verifyPlanBeforeAccess({
+      caller,
+      requestedCount: type === "generate-question" ? 1 : 0,
+      requireSubjectCheck: false,
+    });
 
     // 1. Fetch active AI provider from Firestore
     const snap = await firestore
@@ -141,6 +149,15 @@ router.post("/free-ai", async (req: Request, res: Response) => {
         parsed = { rawContent: aiRes.content };
       }
 
+      if (!planCheck.bypass) {
+        await consumeQuestionQuota({
+          caller,
+          planRef: planCheck.planRef,
+          servedCount: 1,
+          action: "free_ai_generate_question",
+        });
+      }
+
       res.json({
         success: true,
         type: "generate-question",
@@ -180,6 +197,10 @@ router.post("/free-ai", async (req: Request, res: Response) => {
       model
     });
   } catch (error: any) {
+    if (error instanceof PlanAccessError) {
+      res.status(error.status).json({ error: error.message, code: error.code });
+      return;
+    }
     req.log?.error({ err: error }, "Free AI endpoint error");
     res.status(500).json({
       error: "Free AI processing failed",

@@ -21,12 +21,15 @@ import PlansPage from "@/pages/plans";
 import PaymentsPage from "@/pages/payments";
 import StudentsPage from "@/pages/students";
 import SettingsPage from "@/pages/settings";
+import StudentAiControlPage from "@/pages/student-ai";
 import BrowserPage from "@/pages/browser";
 import ChromeBrowserPage from "@/pages/chrome-browser";
 import PdfExtractorPage from "@/pages/pdf-extractor";
 import SubAdminsPage from "@/pages/sub-admins";
 import ApprovalsPage from "@/pages/approvals";
 import ActivityLogsPage from "@/pages/activity-logs";
+import MevadaSchoolPage from "@/pages/mevada-school";
+import MevadaSchoolAdminPage from "@/pages/mevada-school-admin";
 
 const queryClient = new QueryClient();
 
@@ -53,6 +56,7 @@ function AdminProtectedRoutes() {
           <Route path="/plans" component={PlansPage} />
           <Route path="/payments" component={PaymentsPage} />
           <Route path="/students" component={StudentsPage} />
+          <Route path="/student-ai" component={StudentAiControlPage} />
           <Route path="/settings" component={SettingsPage} />
           <Route path="/" component={() => <Redirect to="/dashboard" replace />} />
           <Route component={NotFound} />
@@ -62,19 +66,31 @@ function AdminProtectedRoutes() {
   );
 }
 
+function AppRoutes() {
+  const pathname = window.location.pathname.replace(/\/+$/, "") || "/";
+  if (pathname === "/mevadaschool") return <MevadaSchoolPage />;
+  if (pathname === "/mevadaschooladmin" || pathname === "/mevadaschool/admin") {
+    return <MevadaSchoolAdminPage />;
+  }
+
+  return (
+    <WouterRouter base="/kparkadmin">
+      <Switch>
+        <Route path="/login" component={LoginPage} />
+        <Route path="/" component={() => <Redirect to="/dashboard" replace />} />
+        <Route path="/:rest*" component={AdminProtectedRoutes} />
+      </Switch>
+    </WouterRouter>
+  );
+}
+
 export default function App() {
   useAppInit();
 
   return (
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
-        <WouterRouter base="/kparkadmin">
-          <Switch>
-            <Route path="/login" component={LoginPage} />
-            <Route path="/" component={() => <Redirect to="/dashboard" replace />} />
-            <Route path="/:rest*" component={AdminProtectedRoutes} />
-          </Switch>
-        </WouterRouter>
+        <AppRoutes />
         <Toaster />
       </TooltipProvider>
     </QueryClientProvider>

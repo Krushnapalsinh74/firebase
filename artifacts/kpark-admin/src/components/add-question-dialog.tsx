@@ -2,6 +2,7 @@ import React, { useState, useRef } from 'react';
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
   DialogTrigger,
@@ -243,6 +244,9 @@ export function AddQuestionDialog() {
       </DialogTrigger>
 
       <DialogContent className="max-w-5xl max-h-[92vh] overflow-y-auto p-0 gap-0">
+        <DialogDescription className="sr-only">
+          Create a manual question with math formatting, options, answer key, and curriculum assignment.
+        </DialogDescription>
         <DialogHeader className="p-6 pb-4 border-b bg-muted/20 sticky top-0 z-10 backdrop-blur">
           <div className="flex items-center justify-between">
             <div className="space-y-1">

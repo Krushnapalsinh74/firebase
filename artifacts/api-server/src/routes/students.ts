@@ -1,9 +1,8 @@
 import { Router } from "express";
 import { firestore, nextId, docToObj, nowTs } from "@workspace/db";
-import { requireAuth } from "../lib/auth.js";
+import { requireAuth, signToken } from "../lib/auth.js";
 import { getAuth } from "firebase-admin/auth";
 import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
 
 const router = Router();
 
@@ -56,7 +55,7 @@ router.get("/students", requireAuth, async (req, res) => {
         let planName: string | null = null;
         let questionsUsed = 0;
         if (uplan) {
-          questionsUsed = uplan.questionsUsed || 0;
+          questionsUsed = Number(uplan.usedQuestionsCount ?? uplan.questionsUsed ?? 0);
           const plan = plans.find(p => String(p.id) === String(uplan.planId));
           if (plan) planName = (plan as any).name;
         }
@@ -81,6 +80,7 @@ router.get("/students", requireAuth, async (req, res) => {
           lastSignIn: authUser.metadata?.lastSignInTime || null,
           planName,
           questionsUsed,
+          usedQuestionsCount: questionsUsed,
         };
       })
       // Sort newest first
@@ -93,26 +93,20 @@ router.get("/students", requireAuth, async (req, res) => {
   }
 });
 
-// ── POST /students/register — register a new student with a plan ──────────────
+// ── POST /students/register — register a new student account ─────────────────
 router.post("/students/register", async (req, res) => {
   try {
-    const { name, email, password, planId } = req.body;
+    const { name, email, password, phone } = req.body;
 
-    if (!name || !email || !password || !planId) {
+    if (!name || !email || !password) {
       res.status(400).json({ error: "Missing required fields" });
       return;
     }
 
-    const usersSnap = await firestore.collection("users").where("email", "==", email).limit(1).get();
+    const cleanEmail = String(email).toLowerCase().trim();
+    const usersSnap = await firestore.collection("users").where("email", "==", cleanEmail).limit(1).get();
     if (!usersSnap.empty) {
       res.status(400).json({ error: "Email already in use" });
-      return;
-    }
-
-    const planDoc = await firestore.collection("plans").doc(String(planId)).get();
-    const plan = docToObj(planDoc);
-    if (!plan) {
-      res.status(404).json({ error: "Plan not found" });
       return;
     }
 
@@ -120,25 +114,24 @@ router.post("/students/register", async (req, res) => {
     const userId = await nextId("users");
     const now = nowTs();
     await firestore.collection("users").doc(String(userId)).set({
-      id: userId, email, name, passwordHash,
-      role: "student", isActive: true,
-      createdAt: now, updatedAt: now,
+      id: userId,
+      email: cleanEmail,
+      name: String(name).trim(),
+      phone: phone ? String(phone).trim() : null,
+      phoneNumber: phone ? String(phone).trim() : null,
+      passwordHash,
+      role: "student",
+      authProvider: "password",
+      isActive: true,
+      createdAt: now,
+      updatedAt: now,
     });
 
-    const userPlanId = await nextId("user_plans");
-    await firestore.collection("user_plans").doc(String(userPlanId)).set({
-      id: userPlanId, userId, planId,
-      questionsUsed: 0, isActive: true,
-      createdAt: now, updatedAt: now,
-    });
-
-    const jwtSecret = process.env.JWT_SECRET || "fallback_secret";
-    const token = jwt.sign({ id: userId, email, role: "student" }, jwtSecret, { expiresIn: "7d" });
+    const token = signToken({ userId, email: cleanEmail, role: "student" });
 
     res.status(201).json({
-      user: { id: userId, email, name, role: "student", createdAt: now.toDate().toISOString() },
+      user: { id: userId, email: cleanEmail, name: String(name).trim(), role: "student", createdAt: now.toDate().toISOString() },
       token,
-      order: { id: "mock_order_for_registration", amount: Number(plan.price || 0), currency: "INR" }
     });
   } catch (err) {
     req.log.error({ err }, "Error registering student");

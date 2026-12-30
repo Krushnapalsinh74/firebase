@@ -132,7 +132,7 @@ export default function GeneratePage() {
   const generateMutation = useStartGeneration();
 
   // Multi-difficulty state: selected difficulties with per-level counts
-  const [diffCounts, setDiffCounts] = useState<Partial<Record<DifficultyValue, number>>>({ medium: 5 });
+  const [diffCounts, setDiffCounts] = useState<Partial<Record<DifficultyValue, number | ''>>>({ medium: 5 });
   // Optional marks per difficulty (undefined = no marks set)
   const [marksCounts, setMarksCounts] = useState<Partial<Record<DifficultyValue, number>>>({});
 
@@ -162,7 +162,7 @@ export default function GeneratePage() {
 
   const selectedDifficulties = Object.keys(diffCounts) as DifficultyValue[];
   const activeDifficulties = selectedDifficulties;
-  const totalQuestions = activeDifficulties.reduce((sum, d) => sum + (diffCounts[d] ?? 0), 0);
+  const totalQuestions = activeDifficulties.reduce((sum, d) => sum + (Number(diffCounts[d]) || 0), 0);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -179,7 +179,7 @@ export default function GeneratePage() {
     const errors: string[] = [];
 
     for (const difficulty of runDifficulties) {
-      const count = diffCounts[difficulty] ?? 5;
+      const count = Math.max(1, Math.min(50, Number(diffCounts[difficulty]) || 1));
       const marks = marksCounts[difficulty];
       try {
         const payload = {
@@ -576,8 +576,24 @@ export default function GeneratePage() {
                                     type="number"
                                     min={1}
                                     max={50}
-                                    value={diffCounts[lvl.value] ?? 5}
-                                    onChange={(e) => setCount(lvl.value, parseInt(e.target.value) || 1)}
+                                    value={diffCounts[lvl.value] ?? ''}
+                                    onChange={(e) => {
+                                      const raw = e.target.value;
+                                      if (raw === '') {
+                                        setDiffCounts(prev => ({ ...prev, [lvl.value]: '' }));
+                                        return;
+                                      }
+                                      const parsed = parseInt(raw, 10);
+                                      if (!Number.isNaN(parsed)) {
+                                        setCount(lvl.value, parsed);
+                                      }
+                                    }}
+                                    onBlur={() => {
+                                      const current = diffCounts[lvl.value];
+                                      if (current === '' || current === undefined || Number(current) < 1) {
+                                        setCount(lvl.value, 1);
+                                      }
+                                    }}
                                     className="w-20 h-7 text-sm"
                                   />
                                   <span className="text-xs text-muted-foreground">(max 50)</span>

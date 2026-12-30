@@ -25,6 +25,7 @@ import {
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
   DialogTrigger,
@@ -58,7 +59,7 @@ export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plan
   const { data: historyData, isLoading: isHistoryLoading, refetch: refetchHistory } = useQuery({
     queryKey: ['paymentHistory'],
     queryFn: async () => {
-      const res: any = await customFetch('/payments/history', { method: 'GET' });
+      const res: any = await customFetch('/api/payments/history', { method: 'GET' });
       return res?.data || [];
     },
     enabled: activeTab === 'history',
@@ -77,6 +78,7 @@ export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plan
     chapterId: '' as string | number,
     promoCode: '',
     discountPercent: 0 as string | number,
+    aiTutorEnabled: true,
   });
 
   const { data: standardsData } = useListStandards(
@@ -135,7 +137,7 @@ export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plan
     setFormData({ 
       name: '', price: 0, questionLimit: 100, isActive: true, 
       accessScope: 'all', durationDays: '', boardId: '', standardId: '', subjectId: '', chapterId: '',
-      promoCode: '', discountPercent: 0
+      promoCode: '', discountPercent: 0, aiTutorEnabled: true
     });
     setEditingPlan(null);
   };
@@ -155,6 +157,7 @@ export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plan
       chapterId: plan.chapterId ?? '',
       promoCode: (plan as any).promoCode ?? '',
       discountPercent: (plan as any).discountPercent ?? 0,
+      aiTutorEnabled: (plan as any).aiTutorEnabled !== false,
     });
     setIsDialogOpen(true);
   };
@@ -191,7 +194,7 @@ export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plan
     setPurchasingPlanId(plan.id);
     try {
       // 1. Create order on backend
-      const orderRes: any = await customFetch('/payments/order', {
+      const orderRes: any = await customFetch('/api/payments/order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ planId: plan.id }),
@@ -219,7 +222,7 @@ export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plan
         handler: async (response) => {
           // 3. Verify signature on backend
           try {
-            const verifyRes: any = await customFetch('/payments/verify', {
+            const verifyRes: any = await customFetch('/api/payments/verify', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
@@ -292,6 +295,9 @@ export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plan
             <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
               <DialogHeader>
                 <DialogTitle>{editingPlan ? 'Edit Plan' : 'Create New Plan'}</DialogTitle>
+                <DialogDescription>
+                  Configure pricing, question quota, validity duration, and curriculum access scope for this plan.
+                </DialogDescription>
               </DialogHeader>
               <form onSubmit={handleSubmit} className="space-y-4 pt-4">
                 <div className="grid grid-cols-2 gap-4">
@@ -309,10 +315,12 @@ export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plan
                     <Input 
                       id="price" 
                       type="number" 
+                      min={0}
                       value={formData.price}
-                      onChange={(e) => setFormData({ ...formData, price: Number(e.target.value) })}
+                      onChange={(e) => setFormData({ ...formData, price: Math.max(0, Number(e.target.value)) })}
                       required
                     />
+                    <p className="text-[11px] text-muted-foreground">Set 0 for a Free Starter Plan (1-time instant claim without Razorpay).</p>
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="questionLimit">Question Limit</Label>
@@ -449,6 +457,17 @@ export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plan
                 )}
 
                 <div className="flex items-center justify-between pt-4 border-t">
+                  <div>
+                    <Label htmlFor="aiTutorEnabled">AI Tutor Included</Label>
+                    <p className="text-xs text-muted-foreground">Used when Student AI mode is "Selected Plans Only".</p>
+                  </div>
+                  <Switch
+                    id="aiTutorEnabled"
+                    checked={formData.aiTutorEnabled}
+                    onCheckedChange={(checked) => setFormData({ ...formData, aiTutorEnabled: checked })}
+                  />
+                </div>
+                <div className="flex items-center justify-between pt-4 border-t">
                   <Label htmlFor="isActive">Active Status</Label>
                   <Switch 
                     id="isActive"
@@ -498,9 +517,13 @@ export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plan
                 const isBuying = purchasingPlanId === plan.id;
                 return (
                   <Card key={plan.id} className="relative flex flex-col justify-between border-2 hover:border-primary/50 transition-all shadow-sm">
-                    {plan.price > 0 && (
+                    {plan.price > 0 ? (
                       <div className="absolute -top-3 right-4 bg-primary text-primary-foreground px-3 py-0.5 rounded-full text-xs font-semibold shadow-sm">
                         Popular
+                      </div>
+                    ) : (
+                      <div className="absolute -top-3 right-4 bg-emerald-600 text-white px-3 py-0.5 rounded-full text-xs font-semibold shadow-sm">
+                        Free Starter
                       </div>
                     )}
                     <CardHeader>
@@ -516,7 +539,7 @@ export default function PlansPage({ defaultTab = 'plans' }: { defaultTab?: 'plan
                         </span>
                       </div>
                       <div className="mt-4 flex items-baseline gap-1">
-                        <span className="text-3xl font-extrabold tracking-tight">₹{plan.price}</span>
+                        <span className="text-3xl font-extrabold tracking-tight">{plan.price <= 0 ? 'FREE' : `₹${plan.price}`}</span>
                         <span className="text-sm text-muted-foreground">
                           {plan.durationDays ? ` / ${plan.durationDays} days` : ' / lifetime'}
                         </span>

@@ -12,7 +12,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { format, parseISO } from 'date-fns';
 import { Loader2, CheckCircle2, XCircle, Clock, StopCircle } from 'lucide-react';
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Button } from '@/components/ui/button';
 
@@ -120,6 +120,9 @@ function JobRow({ job, badge }: { job: any, badge: React.ReactNode }) {
       <DialogContent className="max-w-4xl w-[92vw] max-h-[90vh] flex flex-col gap-0 p-0">
         <DialogHeader className="px-6 pt-6 pb-4 border-b flex-shrink-0">
           <DialogTitle>Job Details</DialogTitle>
+          <DialogDescription className="sr-only">
+            Live pipeline logs and generated questions for job {job.jobId}.
+          </DialogDescription>
           <div className="flex items-center gap-2 pt-1">
             {badge}
             <span className="text-sm text-muted-foreground font-mono">{job.jobId}</span>

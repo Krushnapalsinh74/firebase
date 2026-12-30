@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import { Link, useLocation } from 'wouter';
-import { LayoutDashboard, CreditCard, Layers, Sparkles, FileUp, LibraryBig, History, Cpu, FileText, BarChart3, LogOut, Menu, Pin, PinOff, Sun, Moon, Globe, IndianRupee, Users, Settings, MonitorPlay, UserCheck, CheckCircle2, ScrollText, Chrome } from 'lucide-react';
+import { LayoutDashboard, CreditCard, Layers, Sparkles, FileUp, LibraryBig, History, Cpu, FileText, BarChart3, LogOut, Menu, Pin, PinOff, Sun, Moon, Globe, IndianRupee, Users, Settings, MonitorPlay, UserCheck, CheckCircle2, ScrollText, Chrome, Bot } from 'lucide-react';
 import { useAuthStore } from '@/hooks/use-auth';
 import { useThemeStore } from '@/hooks/use-theme';
-import { Sheet, SheetContent, SheetTrigger } from '@/components/ui/sheet';
+import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
@@ -37,6 +37,7 @@ const allNavItems: NavItemDef[] = [
   { href: '/plans', label: 'Plans & Pricing', icon: IndianRupee, superAdminOnly: true },
   { href: '/payments', label: 'Payments', icon: CreditCard, superAdminOnly: true },
   { href: '/students', label: 'Students', icon: Users, superAdminOnly: true },
+  { href: '/student-ai', label: 'Student AI', icon: Bot, superAdminOnly: true },
   { href: '/settings', label: 'Settings', icon: Settings, superAdminOnly: true },
 ];
 
@@ -138,6 +139,8 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
             </Button>
           </SheetTrigger>
           <SheetContent side="left" className="w-[240px] flex flex-col">
+            <SheetTitle className="sr-only">Navigation Menu</SheetTitle>
+            <SheetDescription className="sr-only">Admin panel navigation links and account actions.</SheetDescription>
             <div className="flex h-14 items-center px-2">
               <img src="/logo.png" alt="Knowledge Park" className="h-8 w-auto object-contain" />
             </div>

@@ -30,10 +30,12 @@ router.get("/user/profile", async (req, res) => {
       id: doc.id,
       email: data.email,
       name: data.name,
-      boardId: data.boardId,
-      boardName: data.boardName,
-      standardId: data.standardId,
-      standardName: data.standardName,
+      phone: data.phone || data.phoneNumber || null,
+      boardId: data.boardId ?? null,
+      boardName: data.boardName ?? null,
+      standardId: data.standardId ?? null,
+      standardName: data.standardName ?? null,
+      preferredLanguage: data.preferredLanguage || "en",
       role: data.role,
     });
   } catch (err) {
@@ -43,7 +45,7 @@ router.get("/user/profile", async (req, res) => {
 });
 
 router.post("/user/profile", async (req, res) => {
-  const { email, name, boardId, boardName, standardId, standardName } = req.body ?? {};
+  const { email, name, phone, preferredLanguage, boardId, boardName, standardId, standardName } = req.body ?? {};
   if (!email) {
     res.status(400).json({ error: "email is required" });
     return;
@@ -65,13 +67,28 @@ router.post("/user/profile", async (req, res) => {
       // Update existing user
       const doc = usersSnap.docs[0];
       const updates: any = { updatedAt: now };
-      
+      const clearAcademic = Boolean(req.body?.clearBoardStandard);
+
       if (name != null) updates.name = String(name);
-      if (boardId != null) updates.boardId = String(boardId);
-      if (boardName != null) updates.boardName = String(boardName);
-      if (standardId != null) updates.standardId = String(standardId);
-      if (standardName != null) updates.standardName = String(standardName);
-      
+      if (phone != null && phone !== "") {
+        updates.phone = String(phone).trim();
+        updates.phoneNumber = String(phone).trim();
+      }
+      if (preferredLanguage != null && preferredLanguage !== "") {
+        updates.preferredLanguage = String(preferredLanguage);
+      }
+      if (clearAcademic) {
+        updates.boardId = null;
+        updates.boardName = null;
+        updates.standardId = null;
+        updates.standardName = null;
+      } else {
+        if (boardId !== undefined) updates.boardId = boardId != null && boardId !== "" ? String(boardId) : null;
+        if (boardName !== undefined) updates.boardName = boardName != null && boardName !== "" ? String(boardName) : null;
+        if (standardId !== undefined) updates.standardId = standardId != null && standardId !== "" ? String(standardId) : null;
+        if (standardName !== undefined) updates.standardName = standardName != null && standardName !== "" ? String(standardName) : null;
+      }
+
       await doc.ref.update(updates);
     } else {
       // Create new user
@@ -80,6 +97,9 @@ router.post("/user/profile", async (req, res) => {
         id: userId,
         email: normalizedEmail,
         name: name != null ? String(name) : "",
+        phone: phone != null && phone !== "" ? String(phone).trim() : null,
+        phoneNumber: phone != null && phone !== "" ? String(phone).trim() : null,
+        preferredLanguage: preferredLanguage || "en",
         boardId: boardId != null ? String(boardId) : null,
         boardName: boardName != null ? String(boardName) : null,
         standardId: standardId != null ? String(standardId) : null,

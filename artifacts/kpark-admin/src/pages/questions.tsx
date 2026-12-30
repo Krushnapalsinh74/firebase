@@ -796,17 +796,18 @@ function getDifficultyColor(diff: string) {
 function QuestionList({ questions, selectedIds, onToggleSelect, onDelete, onRequestApproval }: QuestionListProps) {
   const [openId, setOpenId] = useState<number | null>(null);
   const [translatingId, setTranslatingId] = useState<number | null>(null);
-  const [translations, setTranslations] = useState<Record<number, { question: string, options: string, correctAnswer: string, explanation: string }>>({});
+  const [translations, setTranslations] = useState<Record<string, { question: string, options: any, correctAnswer: string, explanation: string }>>({});
   const [targetLang, setTargetLang] = useState<string>('hi');
   const [deletingTranslationId, setDeletingTranslationId] = useState<number | null>(null);
   const token = useAuthStore((s) => s.token);
   const queryClient = useQueryClient();
 
   const handleTranslate = async (q: Question) => {
-    if (targetLang === 'en') {
+    const langForRequest = targetLang;
+    if (langForRequest === 'en') {
       setTranslations(prev => {
         const next = { ...prev };
-        delete next[q.id];
+        delete next[`${q.id}:${langForRequest}`];
         return next;
       });
       return;
@@ -817,7 +818,7 @@ function QuestionList({ questions, selectedIds, onToggleSelect, onDelete, onRequ
       const res = await fetch('/api/translate-question', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ questionId: q.id, targetLanguage: targetLang }),
+        body: JSON.stringify({ questionId: q.id, targetLanguage: langForRequest }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -831,7 +832,7 @@ function QuestionList({ questions, selectedIds, onToggleSelect, onDelete, onRequ
       const data = await res.json();
       setTranslations(prev => ({
         ...prev,
-        [q.id]: data.translations[targetLang]
+        [`${q.id}:${langForRequest}`]: data.translations[langForRequest]
       }));
     } catch (err: any) {
       console.error(err);
@@ -843,13 +844,25 @@ function QuestionList({ questions, selectedIds, onToggleSelect, onDelete, onRequ
 
   const getDisplayedText = (q: Question, field: 'question' | 'options' | 'correctAnswer' | 'explanation'): string => {
     let val: any;
+    const localTrans = translations[`${q.id}:${targetLang}`];
     if (targetLang === 'en') val = q[field];
-    else if (q.translations?.[targetLang]?.[field]) val = q.translations[targetLang][field];
-    else if (translations[q.id]?.[field]) val = translations[q.id][field];
+    else if (localTrans?.[field] != null && localTrans[field] !== '') val = localTrans[field];
+    else if (q.translations?.[targetLang]?.[field] != null && q.translations[targetLang][field] !== '') val = q.translations[targetLang][field];
     else val = q[field];
 
     if (val == null) return '';
-    if (typeof val === 'string') return val;
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (field === 'options' && ((trimmed.startsWith('[') && trimmed.endsWith(']')) || (trimmed.startsWith('{') && trimmed.endsWith('}')))) {
+        try {
+          val = JSON.parse(trimmed);
+        } catch {
+          return val;
+        }
+      } else {
+        return val;
+      }
+    }
     if (Array.isArray(val)) {
       return val
         .map((item: any) => {
@@ -886,9 +899,7 @@ function QuestionList({ questions, selectedIds, onToggleSelect, onDelete, onRequ
       queryClient.invalidateQueries({ queryKey: getListQuestionsQueryKey() });
       setTranslations(prev => {
         const next = { ...prev };
-        if (next[q.id]) {
-           delete next[q.id];
-        }
+        delete next[`${q.id}:${targetLang}`];
         return next;
       });
     } catch (err: any) {
@@ -1038,7 +1049,7 @@ function QuestionList({ questions, selectedIds, onToggleSelect, onDelete, onRequ
                         <Globe className="h-4 w-4 mr-2" />
                         {translatingId === q.id ? 'Translating...' : 'Translate'}
                       </Button>
-                      {targetLang !== 'en' && (q.translations?.[targetLang] || translations[q.id]) && (
+                      {targetLang !== 'en' && (q.translations?.[targetLang] || translations[`${q.id}:${targetLang}`]) && (
                         <Button
                           variant="outline"
                           size="sm"

@@ -54,7 +54,7 @@ export default function SettingsPage() {
   const { data, isLoading } = useQuery({
     queryKey: ['paymentSettings'],
     queryFn: async () => {
-      const res = await customFetch('/settings/payment', { method: 'GET' });
+      const res = await customFetch('/api/settings/payment', { method: 'GET' });
       return res as PaymentSettingsData;
     },
   });
@@ -71,7 +71,7 @@ export default function SettingsPage() {
 
   const updateMutation = useMutation({
     mutationFn: async (payload: PaymentSettingsData) => {
-      const res = await customFetch('/settings/payment', {
+      const res = await customFetch('/api/settings/payment', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -96,33 +96,50 @@ export default function SettingsPage() {
     },
   });
 
-  const handleTestConnection = async () => {
+  const handleTestConnection = async (autoSaveOnSuccess = false) => {
+    const cleanKeyId = keyId.trim();
+    const cleanSecret = keySecret.trim();
     setTestConnectionStatus({ status: 'testing', message: 'Testing connection to Razorpay...' });
     try {
-      const res: any = await customFetch('/payments/test-keys', {
+      const res: any = await customFetch('/api/payments/test-keys', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          razorpayKeyId: keyId,
-          razorpayKeySecret: keySecret,
+          razorpayKeyId: cleanKeyId,
+          razorpayKeySecret: cleanSecret,
         }),
       });
 
-      if (res.success) {
-        setTestConnectionStatus({
-          status: 'success',
-          message: res.message || 'Razorpay keys are valid and connected!',
-        });
-        toast({ title: 'Razorpay Verified', description: res.message });
+      if (res && typeof res === 'object' && res.success) {
+        if (autoSaveOnSuccess) {
+          await updateMutation.mutateAsync({
+            razorpayKeyId: cleanKeyId,
+            razorpayKeySecret: cleanSecret,
+            webhookSecret: webhookSecret.trim(),
+            testAccountEmail: testAccountEmail.trim(),
+            testAccountPassword: testAccountPassword,
+          });
+          setTestConnectionStatus({
+            status: 'success',
+            message: `Verified & saved to server (${cleanKeyId.startsWith('rzp_live_') ? 'LIVE MODE' : 'TEST MODE'}).`,
+          });
+        } else {
+          setTestConnectionStatus({
+            status: 'success',
+            message: (res.message || 'Razorpay keys are valid!') + ' Click "Verify & Save Razorpay Keys" or "Save Without Testing" to save.',
+          });
+          toast({ title: 'Razorpay Verified', description: res.message });
+        }
       } else {
+        const errMsg = (res && typeof res === 'object' && res.message) || 'Verification failed. Please check keys.';
         setTestConnectionStatus({
           status: 'error',
-          message: res.message || 'Verification failed. Please check keys.',
+          message: errMsg,
         });
-        toast({ title: 'Connection Failed', description: res.message, variant: 'destructive' });
+        toast({ title: 'Connection Failed', description: errMsg, variant: 'destructive' });
       }
     } catch (err: any) {
-      const msg = err?.message || 'Failed to connect to Razorpay. Check credentials.';
+      const msg = err?.data?.message || err?.message || 'Failed to connect to Razorpay. Check credentials.';
       setTestConnectionStatus({ status: 'error', message: msg });
       toast({ title: 'Connection Error', description: msg, variant: 'destructive' });
     }
@@ -131,10 +148,10 @@ export default function SettingsPage() {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     updateMutation.mutate({
-      razorpayKeyId: keyId,
-      razorpayKeySecret: keySecret,
-      webhookSecret: webhookSecret,
-      testAccountEmail: testAccountEmail,
+      razorpayKeyId: keyId.trim(),
+      razorpayKeySecret: keySecret.trim(),
+      webhookSecret: webhookSecret.trim(),
+      testAccountEmail: testAccountEmail.trim(),
       testAccountPassword: testAccountPassword,
     });
   };
@@ -150,7 +167,7 @@ export default function SettingsPage() {
     }
     setIsResettingData(true);
     try {
-      await customFetch('/settings/reset-all-data', { method: 'POST' });
+      await customFetch('/api/settings/reset-all-data', { method: 'POST' });
       toast({
         title: 'Factory Reset Complete',
         description: 'All questions, papers, syllabus hierarchy, and logs have been wiped.',
@@ -172,7 +189,7 @@ export default function SettingsPage() {
   const handleResetAllUsers = async () => {
     setIsResettingUsers(true);
     try {
-      const res: any = await customFetch('/students/all', { method: 'DELETE' });
+      const res: any = await customFetch('/api/students/all', { method: 'DELETE' });
       toast({
         title: 'All Users Removed',
         description: `Successfully wiped ${res.deletedCount ?? 'all'} student accounts.`,
@@ -223,17 +240,41 @@ export default function SettingsPage() {
                   </CardDescription>
                 </div>
               </div>
-              <span className={`px-2.5 py-0.5 rounded-full text-xs font-medium border ${keyId ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-800' : 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-400 dark:border-amber-800'}`}>
-                {keyId ? 'Configured' : 'Not Configured'}
-              </span>
+              <div className="flex items-center gap-2 flex-wrap">
+                {keyId.trim().startsWith('rzp_live_') ? (
+                  <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold border bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-800">
+                    LIVE MODE
+                  </span>
+                ) : keyId.trim().startsWith('rzp_test_') ? (
+                  <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold border bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-400 dark:border-amber-800">
+                    TEST MODE
+                  </span>
+                ) : (
+                  <span className="px-2.5 py-0.5 rounded-full text-xs font-medium border bg-muted text-muted-foreground">
+                    Not Configured
+                  </span>
+                )}
+                {(keyId.trim() !== (data?.razorpayKeyId || '').trim() ||
+                  (keySecret.trim() !== '' && !keySecret.trim().startsWith('********'))) && (
+                  <span className="px-2.5 py-0.5 rounded-full text-xs font-medium border bg-amber-100 text-amber-800 border-amber-300">
+                    Unsaved Changes
+                  </span>
+                )}
+              </div>
             </div>
+            {data?.razorpayKeyId && (
+              <p className="text-xs text-muted-foreground mt-1">
+                Active server key: <code className="font-mono">{data.razorpayKeyId}</code>{' '}
+                ({data.razorpayKeyId.startsWith('rzp_live_') ? 'Live Mode' : 'Test Mode'})
+              </p>
+            )}
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-2">
               <Label htmlFor="razorpayKeyId">Key ID</Label>
               <Input
                 id="razorpayKeyId"
-                placeholder="rzp_test_..."
+                placeholder="rzp_live_... or rzp_test_..."
                 value={keyId}
                 onChange={(e) => setKeyId(e.target.value)}
                 required
@@ -293,13 +334,13 @@ export default function SettingsPage() {
               </div>
             )}
 
-            <div className="pt-2">
+            <div className="pt-2 flex flex-wrap items-center gap-3">
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                onClick={handleTestConnection}
-                disabled={!keyId || testConnectionStatus.status === 'testing'}
+                onClick={() => handleTestConnection(false)}
+                disabled={!keyId.trim() || testConnectionStatus.status === 'testing'}
                 className="gap-2"
               >
                 {testConnectionStatus.status === 'testing' ? (
@@ -307,7 +348,30 @@ export default function SettingsPage() {
                 ) : (
                   <RefreshCw className="h-3.5 w-3.5" />
                 )}
-                Test Razorpay Connection
+                Test Connection
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => handleTestConnection(true)}
+                disabled={!keyId.trim() || testConnectionStatus.status === 'testing' || updateMutation.isPending}
+                className="gap-2"
+              >
+                {updateMutation.isPending || testConnectionStatus.status === 'testing' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                )}
+                Verify &amp; Save Razorpay Keys
+              </Button>
+              <Button
+                type="submit"
+                variant="secondary"
+                size="sm"
+                disabled={updateMutation.isPending}
+                className="gap-2"
+              >
+                Save Without Testing
               </Button>
             </div>
           </CardContent>

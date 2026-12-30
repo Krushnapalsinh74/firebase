@@ -40,7 +40,7 @@ export default function StudentsPage() {
   const handleDeleteAll = async () => {
     setIsDeleting(true);
     try {
-      const res: any = await customFetch('/students/all', {
+      const res: any = await customFetch('/api/students/all', {
         method: 'DELETE',
       });
       toast({
