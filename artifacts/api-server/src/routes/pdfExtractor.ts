@@ -304,6 +304,28 @@ export function normalizeLangCode(raw?: any, sampleText?: string): string {
   return "en";
 }
 
+const LANG_DISPLAY_NAMES: Record<string, string> = {
+  en: "English",
+  gu: "Gujarati (ગુજરાતી)",
+  hi: "Hindi (हिन्दी)",
+  mr: "Marathi (मराठी)",
+  ta: "Tamil (தமிழ்)",
+  te: "Telugu (తెలుగు)",
+  bn: "Bengali (বাংলা)",
+  kn: "Kannada (ಕನ್ನಡ)",
+  ml: "Malayalam (മലയാളം)",
+  pa: "Punjabi (ਪੰਜਾਬੀ)",
+  ur: "Urdu (اردو)",
+};
+
+export function detectQuestionLanguageLabel(q: any): string {
+  const optsText = Array.isArray(q?.options)
+    ? q.options.map((o: any) => (typeof o === "string" ? o : String(o?.text || ""))).join(" ")
+    : "";
+  const code = normalizeLangCode(q?.detectedLanguage, `${q?.question || ""} ${optsText}`);
+  return LANG_DISPLAY_NAMES[code] || "English";
+}
+
 function normalizeOptionsArray(opts: any): Array<{ id: string; text: string; imageUrl?: string }> | null {
   if (!Array.isArray(opts)) return null;
   return opts.map((opt: any, idx: number) => {
@@ -689,7 +711,7 @@ Target Context: ${setup.contextStr || "General Curriculum"}.
 
 CRITICAL REQUIREMENTS:
 1. EXHAUSTIVE EXTRACTION (ZERO DROPS): Extract EVERY SINGLE distinct numbered question present in the provided document text${chunkHeaderNote} across all sections (MCQs Corner, NCERT Exemplar, Exam Scorer, Case-Based, Assertion-Reason, Numerical, Match Following, etc.). NEVER sample, summarize, skip numbered items, or stop early. Every numbered question in this segment MUST appear as its own item in "questions".
-2. PRESERVE ORIGINAL LANGUAGE IN QUESTION/OPTIONS: Keep the exact original language and script (e.g., Gujarati, Hindi, English) of each question and its options verbatim. Only put alternate translations inside "translations".
+2. PRESERVE ORIGINAL LANGUAGE IN QUESTION, OPTIONS & EXPLANATION: Keep the exact original language and script (e.g., Gujarati, Hindi, English) of each question, its options, AND its "explanation" verbatim. If a question is in Gujarati (or Hindi/Marathi/etc.), write "explanation" in that SAME language/script — NEVER write English explanations for regional-language questions. Only put alternate translations inside "translations".
 3. BROAD SYLLABUS GROUPING & CANONICAL NAMES (CRITICAL):
    - Always format Subject names in clean Title Case (e.g., "Physics", "Chemistry", "Mathematics", "Biology" — NEVER mix "PHYSICS" and "Physics").
    - Group related questions into standard textbook/NCERT Chapters and **broad syllabus Topics** (typically 3–6 topics per chapter, 4–15+ questions sharing a topic).
@@ -699,7 +721,7 @@ CRITICAL REQUIREMENTS:
    - Put the English version in top-level "question", "options", "explanation", "correctAnswer", and put each alternate language under "translations": { "gu": { "question": "...", "options": [...], "explanation": "...", "correctAnswer": "..." } } (valid codes: "gu", "hi", "mr", "ta", "te", "bn", "kn", "ml", "pa", "ur", "en").
    - Always set "detectedLanguage" ("en", "gu", "hi", etc.) for the top-level text, "questionNumber" if printed (e.g. "12"), and "canonicalEnglishSummary" (concise 8–15 word English topic/concept + numbers/formula fingerprint).
    - If the current question matches an already-cached question from a previous batch in another language, set "sameAsCachedId" to its cached ID (e.g. "Q_12") so it attaches as a translation.
-5. ANSWER & CONCISE EXPLANATION: Determine "correctAnswer" (e.g. "A", "B", "C", "D") and keep "explanation" very concise (1–2 crisp sentences during extraction, or "" if unsolved so the next auto-solve step expands it cleanly without truncating this segment's JSON).
+5. ANSWER & CONCISE EXPLANATION: Determine "correctAnswer" (e.g. "A", "B", "C", "D") and keep "explanation" very concise (1–2 crisp sentences during extraction, written in the SAME language/script as the question, or "" if unsolved so the next auto-solve step expands it cleanly without truncating this segment's JSON).
 6. LaTeX MATH NOTATION: Preserve and format all mathematical equations, variables, and formulas using clean LaTeX ($...$ inline, $$...$$ block).
 7. STRICT JSON-ONLY OUTPUT: Return exactly one valid JSON object matching the requested schema. Do not include Markdown fences, headings, introductions, conclusions, corrections, extraction notes, or any other text before or after the JSON. The first non-whitespace character must be '{' and the last non-whitespace character must be '}'. Use ordinary JSON delimiters and never Markdown-escape punctuation: do not write \\[, \\], \\_, or \\> as JSON syntax or text escapes. Inside strings, use only valid JSON escapes. Put any necessary caveats inside the relevant JSON field; never add prose outside the object.${typesFilterStr}${imageInstructions}${directPdfDiagramInstructions}${setup.topicSpreadingInstructions}${reusedOutlineNote}`;
 
@@ -3472,6 +3494,7 @@ router.post("/ai/solve-missing-answers", requireAuth, async (req, res) => {
 
     const systemPrompt = `You are a master academic solver and exam evaluator (JEE/NEET/CBSE/NCERT).
 Accurately SOLVE each question, identify the exact correct option letter ("A", "B", "C", "D"), and write a detailed, step-by-step mathematical solution.
+CRITICAL LANGUAGE RULE: Always write "explanation" in the EXACT SAME language and script as the question (matching each item's "targetExplanationLanguage"). If the question is in Gujarati (ગુજરાતી), write the entire explanation in Gujarati script; if Hindi, in Hindi script; if English, in English. NEVER switch to English when solving a non-English question.
 Return ONLY a valid JSON array matching the exact questions list length and order.`;
 
     const CHUNK_SIZE = 4;
@@ -3485,9 +3508,10 @@ Return ONLY a valid JSON array matching the exact questions list length and orde
         question: q.question,
         options: q.options,
         questionType: q.questionType || "single_choice",
+        targetExplanationLanguage: detectQuestionLanguageLabel(q),
       }));
 
-      const userPrompt = `Solve these ${questionsToSolve.length} questions and output the correct answer and detailed explanation for each:
+      const userPrompt = `Solve these ${questionsToSolve.length} questions and output the correct answer and detailed explanation (written in each item's "targetExplanationLanguage") for each:
 ${JSON.stringify(questionsToSolve, null, 2)}
 
 Return a JSON array in this exact format:

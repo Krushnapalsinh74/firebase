@@ -222,12 +222,13 @@ router.post("/curriculum/topic-details", requireAuth, async (req: Request, res: 
 router.post("/generate-questions", requireAuth, async (req: Request, res: Response) => {
   try {
     const caller = (req as any).user;
-    const { board, standard, subject, chapter, topic, options } = (req.body || {}) as {
+    const { board, standard, subject, chapter, topic, language, options } = (req.body || {}) as {
       board?: string;
       standard?: string;
       subject?: string;
       chapter?: string;
       topic?: string;
+      language?: string;
       options?: {
         mode?: string;
         count?: number;
@@ -235,6 +236,22 @@ router.post("/generate-questions", requireAuth, async (req: Request, res: Respon
         difficulty?: string;
       };
     };
+
+    const langCode = String(language || "en").trim().toLowerCase();
+    const langLabelMap: Record<string, string> = {
+      en: "English",
+      gu: "Gujarati (ગુજરાતી)",
+      hi: "Hindi (हिन्दी)",
+      mr: "Marathi (मराठी)",
+      ta: "Tamil (தமிழ்)",
+      te: "Telugu (తెలుగు)",
+      bn: "Bengali (বাংলা)",
+      kn: "Kannada (ಕನ್ನಡ)",
+      ml: "Malayalam (മലയാളം)",
+      pa: "Punjabi (ਪੰਜਾਬੀ)",
+      ur: "Urdu (اردو)",
+    };
+    const targetLanguageLabel = langLabelMap[langCode] || (langCode && langCode !== "en" ? langCode : "English");
 
     const requestedCount = Math.min(25, Math.max(1, Number(options?.count || 5)));
     const difficulty = String(options?.difficulty || "medium").toLowerCase();
@@ -278,6 +295,9 @@ router.post("/generate-questions", requireAuth, async (req: Request, res: Respon
       '- correctAnswer MUST be "A", "B", "C", or "D" matching the correct index in options.',
       "- Vary the correct answer position across A, B, C, and D.",
       "- Escape LaTeX backslashes properly in JSON (e.g. \\\\frac, \\\\times, \\\\text).",
+      targetLanguageLabel !== "English"
+        ? `- Write the ENTIRE question, ALL 4 options, AND the step-by-step "explanation" in ${targetLanguageLabel} script (keep LaTeX formulas cleanly wrapped in $...$). NEVER write the explanation in English.`
+        : "- Write question, options, and explanation in clear academic English.",
     ].join("\n");
 
     const userPrompt = [
@@ -286,6 +306,7 @@ router.post("/generate-questions", requireAuth, async (req: Request, res: Respon
       subjectLabel ? `Subject: ${subjectLabel}` : "",
       chapterLabel ? `Chapter: ${chapterLabel}` : "",
       topicLabel ? `Topic: ${topicLabel}` : "",
+      `Language: ${targetLanguageLabel}`,
       `Difficulty: ${difficulty}`,
       `Number of MCQs to generate: ${effectiveCount}`,
       options?.seed ? `Variation seed: ${options.seed}` : "",

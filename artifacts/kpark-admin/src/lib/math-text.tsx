@@ -355,6 +355,80 @@ function splitListItems(body: string): string[] {
   return items.filter(Boolean);
 }
 
+function parsePipeTableCells(line: string): string[] | null {
+  if (!line.includes('|')) return null;
+  let s = line.trim();
+  if (!s) return null;
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+  const cells: string[] = [];
+  let cur = '';
+  for (let idx = 0; idx < s.length; idx++) {
+    if (s[idx] === '\\' && s[idx + 1] === '|') {
+      cur += '|';
+      idx++;
+      continue;
+    }
+    if (s[idx] === '|') {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += s[idx];
+  }
+  cells.push(cur.trim());
+  return cells.length >= 2 ? cells : null;
+}
+
+function tryParseMarkdownTable(src: string, startIdx: number): {
+  headers: string[];
+  alignments: ('left' | 'center' | 'right')[];
+  rows: string[][];
+  endIdx: number;
+} | null {
+  if (startIdx > 0 && src[startIdx - 1] !== '\n') return null;
+  const lines: { text: string; end: number }[] = [];
+  let pos = startIdx;
+  while (pos < src.length) {
+    const nl = src.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? src.length : nl;
+    const rawLine = src.slice(pos, lineEnd).replace(/\r$/, '');
+    if (!rawLine.trim() || !rawLine.includes('|')) break;
+    lines.push({ text: rawLine, end: nl === -1 ? src.length : nl + 1 });
+    pos = nl === -1 ? src.length : nl + 1;
+  }
+  if (lines.length < 2) return null;
+
+  const headers = parsePipeTableCells(lines[0]!.text);
+  const sep = parsePipeTableCells(lines[1]!.text);
+  if (!headers || !sep || sep.length < 2) return null;
+  const isStrictPipeLine = lines[1]!.text.trim().startsWith('|') && lines[1]!.text.trim().endsWith('|');
+  const sepRe = isStrictPipeLine ? /^:?-{1,}:?$/ : /^:?-{2,}:?$/;
+  if (!sep.every((c) => sepRe.test(c))) return null;
+
+  const colCount = Math.max(headers.length, sep.length);
+  const alignments: ('left' | 'center' | 'right')[] = Array.from({ length: colCount }, (_, ci) => {
+    const cell = sep[ci] || '';
+    if (cell.startsWith(':') && cell.endsWith(':')) return 'center';
+    if (cell.endsWith(':')) return 'right';
+    return 'left';
+  });
+  const normHeaders = Array.from({ length: colCount }, (_, ci) => headers[ci] ?? '');
+  const rows: string[][] = [];
+  for (let r = 2; r < lines.length; r++) {
+    const parsed = parsePipeTableCells(lines[r]!.text);
+    if (!parsed) break;
+    rows.push(Array.from({ length: colCount }, (_, ci) => parsed[ci] ?? ''));
+  }
+
+  return {
+    headers: normHeaders,
+    alignments,
+    rows,
+    endIdx: lines[lines.length - 1]!.end,
+  };
+}
+
 function renderProseNodes(src: string, tokens: Part[], keyPrefix: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   let i = 0;
@@ -373,6 +447,51 @@ function renderProseNodes(src: string, tokens: Part[], keyPrefix: string): React
   };
 
   while (i < src.length) {
+    // Markdown pipe table block
+    const mdTable = tryParseMarkdownTable(src, i);
+    if (mdTable) {
+      flushText();
+      const tblKey = `${keyPrefix}-tbl-${nodeIdx++}`;
+      nodes.push(
+        <div key={tblKey} className="my-2 overflow-x-auto max-w-full">
+          <table className="w-full border-collapse border border-slate-300 text-sm bg-white">
+            <thead>
+              <tr className="bg-slate-50">
+                {mdTable.headers.map((h, ci) => (
+                  <th
+                    key={ci}
+                    style={{ textAlign: mdTable.alignments[ci] }}
+                    className="border border-slate-300 px-3 py-1.5 font-semibold text-slate-900"
+                  >
+                    {renderProseNodes(h, tokens, `${tblKey}-h-${ci}`)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            {mdTable.rows.length > 0 && (
+              <tbody>
+                {mdTable.rows.map((row, ri) => (
+                  <tr key={ri}>
+                    {row.map((cell, ci) => (
+                      <td
+                        key={ci}
+                        style={{ textAlign: mdTable.alignments[ci] }}
+                        className="border border-slate-300 px-3 py-1.5 align-top"
+                      >
+                        {renderProseNodes(cell, tokens, `${tblKey}-r-${ri}-${ci}`)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            )}
+          </table>
+        </div>
+      );
+      i = mdTable.endIdx;
+      continue;
+    }
+
     // Embedded math/diagram placeholder
     if (src[i] === '\x00') {
       const m = src.slice(i).match(/^\x00P(\d+)\x00/);
@@ -491,10 +610,11 @@ export function MathText({ children, text, className = '', block = false }: Math
 
   const parts = splitLatex(contentString);
   const hasDisplay = parts.some(p => p.type === 'display');
-  const hasTextLatex = parts.some(
+  const hasMarkdownTable = /(?:^|\n)\s*\|?.+\|.+\r?\n\s*\|?\s*:?-{1,}:?\s*\|/.test(contentString);
+  const hasTextLatex = hasMarkdownTable || parts.some(
     p => p.type === 'text' && /\\(?:begin\{(?:enumerate|itemize)\}|(?:textit|emph|textbf|underline|texttt|textrm|textsf|text|textsc|textsuperscript|textsubscript)\s*\{|item(?![a-zA-Z])|newline(?![a-zA-Z])|[%&#_{}$])|\\\\/.test(p.content)
   );
-  const hasBlockList = /\\begin\{(?:enumerate|itemize)\}/.test(contentString);
+  const hasBlockList = hasMarkdownTable || /\\begin\{(?:enumerate|itemize)\}/.test(contentString);
   const Tag = block || hasDisplay || hasBlockList ? 'div' : 'span';
 
   if (!hasTextLatex) {

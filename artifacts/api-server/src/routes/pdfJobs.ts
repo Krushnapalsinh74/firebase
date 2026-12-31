@@ -5,6 +5,7 @@ import { callAIWithTokens, callGeminiPdfWithTokens, callVisionPageWithTokens, di
 import {
   buildOutlinePromptAddonFromSummary,
   buildSegmentPrompts,
+  detectQuestionLanguageLabel,
   extractImageRegistryFromText,
   normalizeCanonicalSubjectWithMap,
   normalizeLangCode,
@@ -2103,6 +2104,7 @@ Return JSON matching the same schema:
             question: allQuestions[qIdx]?.question || "",
             options: allQuestions[qIdx]?.options || null,
             questionType: allQuestions[qIdx]?.questionType || "single_choice",
+            targetExplanationLanguage: detectQuestionLanguageLabel(allQuestions[qIdx]),
           }));
 
           await refreshLease(jobId, leaseId, {
@@ -2111,8 +2113,9 @@ Return JSON matching the same schema:
 
           const sysPrompt = `You are a master academic solver and exam evaluator (JEE/NEET/CBSE/NCERT).
 Accurately SOLVE each question, identify the exact correct option letter ("A", "B", "C", "D"), and write a detailed, step-by-step mathematical solution.
+CRITICAL LANGUAGE RULE: Always write "explanation" in the EXACT SAME language and script as the question (matching each item's "targetExplanationLanguage"). If the question is in Gujarati (ગુજરાતી), write the entire explanation in Gujarati script; if Hindi, in Hindi script; if English, in English. NEVER switch to English when solving a non-English question.
 Return ONLY a valid JSON array matching the exact questions list length and order.`;
-          const usrPrompt = `Solve these ${slice.length} questions:\n${JSON.stringify(slice, null, 2)}\n\nReturn JSON array: [{"index": ${batchIndices[0]}, "correctAnswer": "B", "explanation": "..."}]`;
+          const usrPrompt = `Solve these ${slice.length} questions (write "explanation" in each question's "targetExplanationLanguage"):\n${JSON.stringify(slice, null, 2)}\n\nReturn JSON array: [{"index": ${batchIndices[0]}, "correctAnswer": "B", "explanation": "..."}]`;
 
           try {
             const aiResult = await callAIWithTokens(token, selectedModel, pType, sysPrompt, usrPrompt, 0.2, 8192, true, provider.baseUrl);
