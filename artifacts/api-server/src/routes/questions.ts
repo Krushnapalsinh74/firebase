@@ -84,6 +84,7 @@ async function enrichQuestionsBatch(items: Array<Record<string, any>>) {
   return items.map((q) => ({
     ...q,
     questionCode: getQuestionCode(q),
+    detectedLanguage: detectQuestionLangCode(String(q.question || ""), q.detectedLanguage),
     topicName: q.topicId != null ? (topicMap.get(String(q.topicId))?.name ?? null) : null,
     chapterName: q.chapterId != null ? (chapterMap.get(String(q.chapterId))?.name ?? null) : null,
     subjectName: q.subjectId != null ? (subjectMap.get(String(q.subjectId))?.name ?? null) : null,
@@ -1448,6 +1449,7 @@ router.post("/questions", requireAuth, async (req, res) => {
       id: qId,
       questionCode: formatQuestionCode(qId),
       question: question.trim(),
+      detectedLanguage: detectQuestionLangCode(question.trim(), req.body?.detectedLanguage),
       questionType: questionType || "mcq",
       difficulty: difficulty || "medium",
       difficultyScore: Number(difficultyScore) || 5,

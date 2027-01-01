@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   useListQuestions,
   getListQuestionsQueryKey,
@@ -16,33 +16,19 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Checkbox } from '@/components/ui/checkbox';
-import { Search, Globe, ChevronDown, CheckSquare, Square, PlayCircle, Loader2 } from 'lucide-react';
+import { Search, Globe, CheckSquare, Square, Loader2, StopCircle, Terminal, Trash2 } from 'lucide-react';
 import { useToast } from '@/hooks/use-toast';
 import { MathText } from '@/lib/math-text';
+import { ADMIN_LANG_OPTIONS, detectQuestionLang } from '@/lib/question-lang';
 import { useAuthStore } from '@/hooks/use-auth';
 import { Progress } from '@/components/ui/progress';
 
 type Difficulty = 'easy' | 'medium' | 'hard' | 'advanced';
 
 const PAGE_SIZE = 50;
+const TRANSLATE_BATCH_SIZE = 5;
 
-const LANG_OPTIONS = [
-  { value: 'hi', label: 'Hindi' },
-  { value: 'gu', label: 'Gujarati' },
-  { value: 'mr', label: 'Marathi' },
-  { value: 'ta', label: 'Tamil' },
-  { value: 'te', label: 'Telugu' },
-  { value: 'bn', label: 'Bengali' },
-  { value: 'fr', label: 'French' },
-  { value: 'de', label: 'German' },
-  { value: 'es', label: 'Spanish' },
-  { value: 'ar', label: 'Arabic' },
-  { value: 'zh', label: 'Chinese (Simplified)' },
-  { value: 'ja', label: 'Japanese' },
-  { value: 'ko', label: 'Korean' },
-  { value: 'ur', label: 'Urdu' },
-  { value: 'pa', label: 'Punjabi' },
-];
+const LANG_OPTIONS = ADMIN_LANG_OPTIONS;
 
 export default function TranslatePage() {
   const [search, setSearch] = useState('');
@@ -51,11 +37,25 @@ export default function TranslatePage() {
   const [page, setPage] = useState(1);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   
-  const [targetLang, setTargetLang] = useState<string>('hi');
+  const [targetLang, setTargetLang] = useState<string>('en');
   const [isTranslating, setIsTranslating] = useState(false);
   const [progress, setProgress] = useState(0);
   const [translatedCount, setTranslatedCount] = useState(0);
+  const [skippedCount, setSkippedCount] = useState(0);
   const [failedCount, setFailedCount] = useState(0);
+  const [logs, setLogs] = useState<string[]>([]);
+  const stopRequestedRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
+  const logsEndRef = useRef<HTMLDivElement | null>(null);
+
+  const appendLog = (msg: string) => {
+    const ts = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    setLogs((prev) => [...prev.slice(-140), `[${ts}] ${msg}`]);
+  };
+
+  useEffect(() => {
+    logsEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }, [logs.length]);
 
   const token = useAuthStore((s) => s.token);
   const queryClient = useQueryClient();
@@ -141,51 +141,100 @@ export default function TranslatePage() {
     }
   };
 
+  const handleStopTranslation = () => {
+    stopRequestedRef.current = true;
+    abortRef.current?.abort();
+    appendLog('⏹ Stop requested by user — halting remaining batches...');
+  };
+
   const handleBulkTranslate = async () => {
     if (selectedIds.size === 0) return;
-    if (!confirm(`Translate ${selectedIds.size} selected question(s) to ${LANG_OPTIONS.find(l => l.value === targetLang)?.label}?`)) return;
-    
+    const langLabel = LANG_OPTIONS.find(l => l.value === targetLang)?.label || targetLang;
+    if (!confirm(`Translate ${selectedIds.size} selected question(s) to ${langLabel} in batches of ${TRANSLATE_BATCH_SIZE}?`)) return;
+
+    stopRequestedRef.current = false;
     setIsTranslating(true);
     setProgress(0);
     setTranslatedCount(0);
+    setSkippedCount(0);
     setFailedCount(0);
-    
-    let currentSuccess = 0;
-    let currentFail = 0;
-    
+
     const idsToTranslate = Array.from(selectedIds);
     const total = idsToTranslate.length;
+    const totalBatches = Math.ceil(total / TRANSLATE_BATCH_SIZE);
+    appendLog(`Starting batch translation: ${total} question(s) → ${langLabel} (${totalBatches} batch${totalBatches > 1 ? 'es' : ''} of up to ${TRANSLATE_BATCH_SIZE}).`);
 
-    for (let i = 0; i < total; i++) {
-      const id = idsToTranslate[i];
+    let currentSuccess = 0;
+    let currentSkip = 0;
+    let currentFail = 0;
+    let processed = 0;
+
+    for (let b = 0; b < totalBatches; b++) {
+      if (stopRequestedRef.current) break;
+
+      const chunk = idsToTranslate.slice(b * TRANSLATE_BATCH_SIZE, (b + 1) * TRANSLATE_BATCH_SIZE);
+      appendLog(`[Batch ${b + 1}/${totalBatches}] Sending ${chunk.length} question(s): [${chunk.join(', ')}]...`);
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+
       try {
-        const res = await fetch('/api/translate-question', {
+        const res = await fetch('/api/translate-questions-batch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ questionId: id, targetLanguage: targetLang }),
+          body: JSON.stringify({ questionIds: chunk, targetLanguage: targetLang, skipSameLanguage: true }),
+          signal: controller.signal,
         });
+        const body = await res.json().catch(() => ({}));
         if (!res.ok) {
-          const errBody = await res.json().catch(() => ({}));
-          throw new Error((errBody as any).details || (errBody as any).error || 'Translation failed');
+          throw new Error((body as any).details || (body as any).error || `HTTP ${res.status}`);
         }
-        currentSuccess++;
-      } catch (err) {
+
+        const tCount = Array.isArray(body.translatedIds) ? body.translatedIds.length : 0;
+        const sCount = Array.isArray(body.skippedIds) ? body.skippedIds.length : 0;
+        const fCount = Array.isArray(body.failedIds) ? body.failedIds.length : 0;
+        currentSuccess += tCount;
+        currentSkip += sCount;
+        currentFail += fCount;
+
+        if (Array.isArray(body.logs)) {
+          body.logs.forEach((line: string) => appendLog(`  ${line}`));
+        }
+        appendLog(`[Batch ${b + 1}/${totalBatches}] Done — translated: ${tCount}, skipped: ${sCount}${fCount > 0 ? `, failed: ${fCount}` : ''}`);
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || stopRequestedRef.current) {
+          appendLog(`[Batch ${b + 1}/${totalBatches}] Cancelled mid-request.`);
+          break;
+        }
         console.error(err);
-        currentFail++;
+        currentFail += chunk.length;
+        appendLog(`[Batch ${b + 1}/${totalBatches}] ⚠ Error: ${err?.message || 'Batch translation failed'}`);
+      } finally {
+        abortRef.current = null;
       }
+
+      processed += chunk.length;
       setTranslatedCount(currentSuccess);
+      setSkippedCount(currentSkip);
       setFailedCount(currentFail);
-      setProgress(Math.round(((i + 1) / total) * 100));
+      setProgress(Math.min(100, Math.round((processed / total) * 100)));
     }
 
-    toast({ 
-      title: 'Bulk Translation Complete', 
-      description: `Successfully translated ${currentSuccess} questions. ${currentFail > 0 ? `Failed: ${currentFail}` : ''}`
+    const wasStopped = stopRequestedRef.current;
+    appendLog(
+      wasStopped
+        ? `⏹ Stopped early — saved ${currentSuccess}, skipped ${currentSkip}, failed ${currentFail}.`
+        : `✅ Completed — translated ${currentSuccess}, skipped ${currentSkip}, failed ${currentFail}.`
+    );
+
+    toast({
+      title: wasStopped ? 'Translation Stopped' : 'Bulk Translation Complete',
+      description: `Translated: ${currentSuccess}${currentSkip > 0 ? `, Skipped (same language): ${currentSkip}` : ''}${currentFail > 0 ? `, Failed: ${currentFail}` : ''}`,
     });
-    
+
     queryClient.invalidateQueries({ queryKey: getListQuestionsQueryKey() });
     setIsTranslating(false);
-    clearSelection();
+    if (!wasStopped) clearSelection();
   };
 
   return (
@@ -220,14 +269,25 @@ export default function TranslatePage() {
             )}
           </div>
           
-          <div className="w-full md:w-auto flex flex-col md:flex-row items-center gap-4">
+          <div className="w-full md:w-auto flex flex-col md:flex-row items-center gap-3">
             {isTranslating ? (
-              <div className="flex items-center gap-3 w-full md:w-64">
+              <div className="flex items-center gap-3 w-full md:w-56">
                 <Progress value={progress} className="flex-1" />
                 <span className="text-sm font-medium min-w-[3rem] text-right">{progress}%</span>
               </div>
             ) : null}
-            
+
+            {isTranslating && (
+              <Button
+                variant="destructive"
+                className="w-full md:w-auto whitespace-nowrap"
+                onClick={handleStopTranslation}
+              >
+                <StopCircle className="h-4 w-4 mr-2" />
+                Stop
+              </Button>
+            )}
+
             <Button 
               className="w-full md:w-auto whitespace-nowrap" 
               onClick={handleBulkTranslate} 
@@ -236,25 +296,62 @@ export default function TranslatePage() {
               {isTranslating ? (
                 <>
                   <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                  Translating...
+                  Translating (Batch)...
                 </>
               ) : (
                 <>
                   <Globe className="h-4 w-4 mr-2" />
-                  Translate {selectedIds.size > 0 ? selectedIds.size : ''} Questions
+                  Translate {selectedIds.size > 0 ? selectedIds.size : ''} in Batches
                 </>
               )}
             </Button>
           </div>
         </div>
         
-        {isTranslating && (
-          <div className="mt-4 flex gap-4 text-sm text-muted-foreground justify-end">
-            <span className="text-green-600 font-medium">Success: {translatedCount}</span>
+        {(isTranslating || translatedCount > 0 || skippedCount > 0 || failedCount > 0) && (
+          <div className="mt-4 flex flex-wrap gap-4 text-sm text-muted-foreground justify-end">
+            <span className="text-green-600 font-medium">Translated: {translatedCount}</span>
+            {skippedCount > 0 && <span className="text-amber-600 font-medium">Skipped: {skippedCount}</span>}
             {failedCount > 0 && <span className="text-red-600 font-medium">Failed: {failedCount}</span>}
           </div>
         )}
       </Card>
+
+      {/* ── Live Translation Logs Panel ── */}
+      {logs.length > 0 && (
+        <Card className="p-4 border border-border bg-card shadow-sm space-y-2">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+              <Terminal className="h-3.5 w-3.5 text-primary" />
+              Translation Logs ({logs.length})
+            </div>
+            {!isTranslating && (
+              <Button variant="ghost" size="sm" className="h-7 px-2 text-xs text-muted-foreground" onClick={() => setLogs([])}>
+                <Trash2 className="h-3.5 w-3.5 mr-1" /> Clear Logs
+              </Button>
+            )}
+          </div>
+          <div className="max-h-48 overflow-y-auto rounded-md bg-slate-950 text-slate-100 p-3 font-mono text-xs space-y-1">
+            {logs.map((line, i) => (
+              <div
+                key={i}
+                className={
+                  line.includes('⚠') || line.includes('Error') || line.includes('failed')
+                    ? 'text-red-400'
+                    : line.includes('✓') || line.includes('✅')
+                    ? 'text-emerald-400'
+                    : line.includes('⏹') || line.includes('skipped')
+                    ? 'text-amber-300'
+                    : 'text-slate-200'
+                }
+              >
+                {line}
+              </div>
+            ))}
+            <div ref={logsEndRef} />
+          </div>
+        </Card>
+      )}
 
       {/* ── Advanced Cascading Database Filters ── */}
       <Card className="p-4 space-y-4 shadow-sm border border-border bg-card">
@@ -400,9 +497,14 @@ export default function TranslatePage() {
         <div className="space-y-3">
           {data.data.map((q: any) => {
             const isSelected = selectedIds.has(q.id);
-            const translationCount = q.translations ? Object.keys(q.translations).length : 0;
+            const origLang = detectQuestionLang(q);
+            const transKeys = q.translations
+              ? Object.keys(q.translations).filter((k) => q.translations?.[k]?.question)
+              : [];
+            const translationCount = transKeys.length;
             const targetTrans = q.translations?.[targetLang];
-            const hasTargetLang = !!targetTrans;
+            const hasTargetTrans = !!targetTrans;
+            const hasTargetLang = hasTargetTrans || origLang.code === targetLang;
 
             const formatOptionsText = (opts: any): string[] => {
               if (!opts) return [];
@@ -448,6 +550,15 @@ export default function TranslatePage() {
                   <div className="flex items-center gap-2 flex-wrap">
                     <Badge variant="outline">{q.difficulty.toUpperCase()}</Badge>
                     <Badge variant="outline">{q.questionType}</Badge>
+                    <Badge variant="outline" className={origLang.badgeCls} title={`Original question language: ${origLang.label}`}>
+                      <Globe className="h-3 w-3 mr-1" />
+                      {origLang.label}{origLang.native !== origLang.label ? ` (${origLang.native})` : ''}
+                    </Badge>
+                    {transKeys.map((code) => (
+                      <Badge key={code} variant="secondary" className="text-[10px] uppercase bg-emerald-500/10 text-emerald-700 border border-emerald-500/20">
+                        + {code}
+                      </Badge>
+                    ))}
                     <span className="text-xs text-muted-foreground ml-auto">
                       {q.subjectName} • {q.chapterName}
                     </span>
@@ -455,7 +566,7 @@ export default function TranslatePage() {
                   <span className="font-medium text-base block">
                     <MathText>{displayedQuestion}</MathText>
                   </span>
-                  {hasTargetLang && (
+                  {hasTargetTrans && (
                     <div className="mt-1 space-y-2 text-xs bg-muted/30 p-3 rounded-md border border-border/50">
                       {displayedOptions.length > 0 && (
                         <div className="space-y-1">
@@ -484,7 +595,9 @@ export default function TranslatePage() {
                     </div>
                     {hasTargetLang && (
                       <Badge variant="secondary" className="text-[10px] bg-green-500/10 text-green-700 hover:bg-green-500/20">
-                        Already has {LANG_OPTIONS.find(l => l.value === targetLang)?.label}
+                        {origLang.code === targetLang
+                          ? `Original is ${LANG_OPTIONS.find(l => l.value === targetLang)?.label}`
+                          : `Already has ${LANG_OPTIONS.find(l => l.value === targetLang)?.label}`}
                       </Badge>
                     )}
                   </div>

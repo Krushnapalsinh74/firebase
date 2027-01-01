@@ -454,6 +454,271 @@ Return JSON array in this format:
   }
 });
 
+function detectLangFromQuestionText(text: string, hint?: unknown): string {
+  const s = String(text || "");
+  if (/[\u0A80-\u0AFF]/.test(s)) return "gu";
+  if (/[\u0900-\u097F]/.test(s)) return "hi";
+  if (/[\u0980-\u09FF]/.test(s)) return "bn";
+  if (/[\u0B80-\u0BFF]/.test(s)) return "ta";
+  if (/[\u0C00-\u0C7F]/.test(s)) return "te";
+  if (/[\u0C80-\u0CFF]/.test(s)) return "kn";
+  if (/[\u0D00-\u0D7F]/.test(s)) return "ml";
+  if (/[\u0A00-\u0A7F]/.test(s)) return "pa";
+  if (/[\u0600-\u06FF]/.test(s)) return "ur";
+  const h = String(hint || "").trim().toLowerCase();
+  return h && h.length <= 5 ? h : "en";
+}
+
+function normalizeBatchOptionsForQuestion(rawOrigOptions: any, translatedOptions: any): any {
+  let orig = rawOrigOptions;
+  let wasJsonStr = false;
+  if (typeof orig === "string") {
+    const t = orig.trim();
+    if ((t.startsWith("[") && t.endsWith("]")) || (t.startsWith("{") && t.endsWith("}"))) {
+      try {
+        orig = JSON.parse(t);
+        wasJsonStr = true;
+      } catch {}
+    }
+  }
+
+  let rebuilt: any = orig;
+  if (Array.isArray(orig) && Array.isArray(translatedOptions)) {
+    rebuilt = orig.map((item: any, idx: number) => {
+      const tItem = translatedOptions[idx];
+      const nextText =
+        tItem != null && typeof tItem === "object"
+          ? String(tItem.text ?? tItem.value ?? "")
+          : String(tItem ?? "");
+      if (item !== null && typeof item === "object") {
+        return { ...item, text: nextText || item.text || "" };
+      }
+      return nextText || String(item ?? "");
+    });
+  } else if (orig && typeof orig === "object" && !Array.isArray(orig) && Array.isArray(translatedOptions)) {
+    const keys = Object.keys(orig);
+    const rebuiltObj: Record<string, string> = {};
+    keys.forEach((k, idx) => {
+      const tItem = translatedOptions[idx];
+      const nextText =
+        tItem != null && typeof tItem === "object"
+          ? String(tItem.text ?? tItem.value ?? "")
+          : String(tItem ?? "");
+      rebuiltObj[k] = nextText || String(orig[k] ?? "");
+    });
+    rebuilt = rebuiltObj;
+  }
+
+  return wasJsonStr ? JSON.stringify(rebuilt) : rebuilt;
+}
+
+router.post("/translate-questions-batch", requireAuth, async (req: Request, res: Response) => {
+  req.socket?.setTimeout(0);
+  res.setTimeout(0);
+  try {
+    const { questionIds, targetLanguage, skipSameLanguage = true } = (req.body || {}) as {
+      questionIds?: Array<string | number>;
+      targetLanguage?: string;
+      skipSameLanguage?: boolean;
+    };
+
+    const uniqueIds = Array.from(
+      new Set((Array.isArray(questionIds) ? questionIds : []).map((id) => String(id).trim()).filter(Boolean))
+    ).slice(0, 12);
+
+    if (!uniqueIds.length || !targetLanguage) {
+      res.status(400).json({ error: "Missing 'questionIds' or 'targetLanguage'" });
+      return;
+    }
+
+    const targetCode = String(targetLanguage).trim().toLowerCase();
+    const langName = LANG_NAMES[targetCode] ?? targetCode;
+
+    const docs = await Promise.all(
+      uniqueIds.map((id) => firestore.collection("questions").doc(id).get().catch(() => null))
+    );
+
+    const logs: string[] = [];
+    const skippedIds: string[] = [];
+    const failedIds: string[] = [];
+    const toTranslate: Array<{ docId: string; data: any; optionsArr: Array<{ id: string; text: string }> }> = [];
+
+    docs.forEach((snap, idx) => {
+      const reqId = uniqueIds[idx]!;
+      if (!snap?.exists) {
+        failedIds.push(reqId);
+        logs.push(`Q#${reqId}: not found in database`);
+        return;
+      }
+      const q = snap.data() as any;
+      const detected = detectLangFromQuestionText(String(q.question || ""), q.detectedLanguage);
+      if (skipSameLanguage && detected === targetCode) {
+        skippedIds.push(reqId);
+        logs.push(`Q#${reqId}: skipped (already in ${langName})`);
+        return;
+      }
+
+      let rawOpts = q.options;
+      if (typeof rawOpts === "string") {
+        const t = rawOpts.trim();
+        if ((t.startsWith("[") && t.endsWith("]")) || (t.startsWith("{") && t.endsWith("}"))) {
+          try { rawOpts = JSON.parse(t); } catch {}
+        }
+      }
+      let optionsArr: Array<{ id: string; text: string }> = [];
+      if (Array.isArray(rawOpts)) {
+        optionsArr = rawOpts.map((o: any, oi: number) => ({
+          id: o && typeof o === "object" && o.id ? String(o.id) : String.fromCharCode(65 + oi),
+          text: o && typeof o === "object" ? String(o.text ?? o.value ?? "") : String(o ?? ""),
+        }));
+      } else if (rawOpts && typeof rawOpts === "object") {
+        optionsArr = Object.entries(rawOpts).map(([k, v]) => ({ id: k, text: String(v ?? "") }));
+      }
+      toTranslate.push({ docId: reqId, data: q, optionsArr });
+    });
+
+    if (toTranslate.length === 0) {
+      res.json({
+        success: true,
+        targetLanguage: targetCode,
+        langName,
+        translatedIds: [],
+        skippedIds,
+        failedIds,
+        logs,
+      });
+      return;
+    }
+
+    const { token, model, providerType, baseUrl } = await resolveTranslationAI();
+
+    const itemsPayload = toTranslate.map((item, idx) => ({
+      index: idx,
+      id: item.docId,
+      question: String(item.data.question || ""),
+      options: item.optionsArr,
+      explanation: String(item.data.explanation || ""),
+    }));
+
+    const systemPrompt = `You are an elite educational translator for JEE/NEET/NCERT/State Board questions.
+Translate each item accurately from its original language (Gujarati, Hindi, English, etc.) into ${langName}.
+RULES:
+1. Preserve LaTeX ($...$, $$...$$, \\(...\\), \\[...\\]), inline <diagram>...</diagram> SVG blocks, Markdown tables (translating only labels/text), option IDs (A,B,C,D), numbers, and symbols EXACTLY.
+2. Translate question stems, options, and explanation clearly in ${langName}.
+3. Return ONLY a valid JSON array matching all ${itemsPayload.length} items with keys: "index", "question", "options", "explanation".`;
+
+    const userPrompt = `Translate these ${itemsPayload.length} questions into ${langName}:
+${JSON.stringify(itemsPayload, null, 2)}`;
+
+    const translatedByIndex = new Map<number, { question: string; options: any; explanation: string }>();
+    try {
+      const aiResult = await callAIWithTokens(
+        token,
+        model,
+        providerType,
+        systemPrompt,
+        userPrompt,
+        0.2,
+        8192,
+        true,
+        baseUrl
+      );
+      let list: any[] = [];
+      try {
+        list = parseJSON<any[]>(aiResult.content);
+      } catch {
+        try {
+          list = JSON.parse(repairJsonWithLatex(aiResult.content));
+        } catch {
+          const m = aiResult.content.match(/\[[\s\S]*\]/);
+          if (m) list = JSON.parse(repairJsonWithLatex(m[0]));
+        }
+      }
+      if (Array.isArray(list)) {
+        list.forEach((entry, idx) => {
+          const targetIdx = typeof entry?.index === "number" ? entry.index : idx;
+          if (targetIdx >= 0 && targetIdx < toTranslate.length && entry?.question) {
+            translatedByIndex.set(targetIdx, {
+              question: String(entry.question).trim(),
+              options: entry.options,
+              explanation: String(entry.explanation || "").trim(),
+            });
+          }
+        });
+      }
+    } catch (batchErr: any) {
+      logs.push(`Batch AI call fallback (${batchErr?.message || "parse error"}) — running per-item safeguard...`);
+    }
+
+    // Per-item fallback for any item missed by batch JSON
+    for (let idx = 0; idx < toTranslate.length; idx++) {
+      if (translatedByIndex.has(idx)) continue;
+      const item = toTranslate[idx]!;
+      try {
+        const texts = [
+          String(item.data.question || ""),
+          String(item.data.explanation || ""),
+          ...item.optionsArr.map((o) => o.text),
+        ];
+        const tr = await protectMathAndTranslate(texts, langName, token, model, providerType, baseUrl);
+        translatedByIndex.set(idx, {
+          question: tr[0] || String(item.data.question || ""),
+          explanation: tr[1] || String(item.data.explanation || ""),
+          options: item.optionsArr.map((o, oi) => ({ id: o.id, text: tr[2 + oi] || o.text })),
+        });
+      } catch (itemErr: any) {
+        failedIds.push(item.docId);
+        logs.push(`Q#${item.docId}: failed (${itemErr?.message || "translation error"})`);
+      }
+    }
+
+    const fbBatch = firestore.batch();
+    const translatedIds: string[] = [];
+    for (let idx = 0; idx < toTranslate.length; idx++) {
+      const item = toTranslate[idx]!;
+      const tr = translatedByIndex.get(idx);
+      if (!tr) continue;
+
+      const finalOpts = normalizeBatchOptionsForQuestion(item.data.options, tr.options);
+      const translatedEntry = {
+        question: tr.question || String(item.data.question || ""),
+        explanation: tr.explanation || String(item.data.explanation || ""),
+        options: finalOpts ?? "",
+        correctAnswer: item.data.correctAnswer ?? "",
+      };
+      const detectedSrc = detectLangFromQuestionText(String(item.data.question || ""), item.data.detectedLanguage);
+      fbBatch.set(
+        firestore.collection("questions").doc(item.docId),
+        {
+          detectedLanguage: detectedSrc,
+          translations: { [targetCode]: translatedEntry },
+        },
+        { merge: true }
+      );
+      translatedIds.push(item.docId);
+    }
+
+    if (translatedIds.length > 0) {
+      await fbBatch.commit();
+      logs.push(`✓ Saved ${translatedIds.length} question(s) → ${langName} (${model})`);
+    }
+
+    res.json({
+      success: true,
+      targetLanguage: targetCode,
+      langName,
+      model,
+      translatedIds,
+      skippedIds,
+      failedIds,
+      logs,
+    });
+  } catch (error: any) {
+    req.log?.error?.({ err: error }, "Batch translate questions failed");
+    res.status(500).json({ error: "Batch translation failed", details: error.message });
+  }
+});
+
 router.post("/translate-question", requireAuth, async (req: Request, res: Response) => {
   try {
     const { questionId, targetLanguage } = req.body;

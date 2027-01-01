@@ -23,6 +23,7 @@ import { Search, Trash2, FileDown, X, CheckSquare, Square, ChevronDown, Globe, S
 import { useToast } from '@/hooks/use-toast';
 import { format, parseISO } from 'date-fns';
 import { MathText } from '@/lib/math-text';
+import { detectQuestionLang } from '@/lib/question-lang';
 import { useAuthStore } from '@/hooks/use-auth';
 import { AddQuestionDialog } from '@/components/add-question-dialog';
 
@@ -804,15 +805,6 @@ function QuestionList({ questions, selectedIds, onToggleSelect, onDelete, onRequ
 
   const handleTranslate = async (q: Question) => {
     const langForRequest = targetLang;
-    if (langForRequest === 'en') {
-      setTranslations(prev => {
-        const next = { ...prev };
-        delete next[`${q.id}:${langForRequest}`];
-        return next;
-      });
-      return;
-    }
-
     setTranslatingId(q.id);
     try {
       const res = await fetch('/api/translate-question', {
@@ -845,8 +837,7 @@ function QuestionList({ questions, selectedIds, onToggleSelect, onDelete, onRequ
   const getDisplayedText = (q: Question, field: 'question' | 'options' | 'correctAnswer' | 'explanation'): string => {
     let val: any;
     const localTrans = translations[`${q.id}:${targetLang}`];
-    if (targetLang === 'en') val = q[field];
-    else if (localTrans?.[field] != null && localTrans[field] !== '') val = localTrans[field];
+    if (localTrans?.[field] != null && localTrans[field] !== '') val = localTrans[field];
     else if (q.translations?.[targetLang]?.[field] != null && q.translations[targetLang][field] !== '') val = q.translations[targetLang][field];
     else val = q[field];
 
@@ -914,6 +905,10 @@ function QuestionList({ questions, selectedIds, onToggleSelect, onDelete, onRequ
       {questions.map((q) => {
         const isSelected = selectedIds.has(q.id);
         const isOpen = openId === q.id;
+        const origLang = detectQuestionLang(q as any);
+        const trCodes = q.translations
+          ? Object.keys(q.translations).filter((k) => q.translations?.[k]?.question)
+          : [];
         return (
           <div
             key={q.id}
@@ -941,6 +936,15 @@ function QuestionList({ questions, selectedIds, onToggleSelect, onDelete, onRequ
                       {q.difficulty.toUpperCase()}
                     </Badge>
                     <Badge variant="outline">{q.questionType}</Badge>
+                    <Badge variant="outline" className={origLang.badgeCls} title={`Original question language: ${origLang.label}`}>
+                      <Globe className="h-3 w-3 mr-1" />
+                      {origLang.label}{origLang.native !== origLang.label ? ` (${origLang.native})` : ''}
+                    </Badge>
+                    {trCodes.map((code) => (
+                      <Badge key={code} variant="secondary" className="text-[10px] uppercase bg-emerald-500/10 text-emerald-700 border border-emerald-500/20">
+                        + {code}
+                      </Badge>
+                    ))}
                     {q.marks != null && (
                       <Badge variant="outline" className="bg-blue-50 text-blue-700 border-blue-200 gap-1">
                         <Star className="h-3 w-3" />{q.marks} mark{q.marks !== 1 ? 's' : ''}
@@ -1049,7 +1053,7 @@ function QuestionList({ questions, selectedIds, onToggleSelect, onDelete, onRequ
                         <Globe className="h-4 w-4 mr-2" />
                         {translatingId === q.id ? 'Translating...' : 'Translate'}
                       </Button>
-                      {targetLang !== 'en' && (q.translations?.[targetLang] || translations[`${q.id}:${targetLang}`]) && (
+                      {(q.translations?.[targetLang] || translations[`${q.id}:${targetLang}`]) && (
                         <Button
                           variant="outline"
                           size="sm"
