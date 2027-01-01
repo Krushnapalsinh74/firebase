@@ -4,6 +4,7 @@ import {
   callAIWithTokens,
   callVisionPageWithTokens,
   discoverLiveGeminiModels,
+  streamAIWithTokens,
 } from "../lib/pipeline.js";
 import {
   evaluateStudentAiAccess,
@@ -132,9 +133,10 @@ router.post("/chat", requireAuth, async (req: Request, res: Response) => {
         : null;
 
     const caller = (req as any).user;
-    const accessStatus = await evaluateStudentAiAccess(caller, {
-      action: imageMatch ? "vision" : "chat",
-    });
+    const [accessStatus, { settings, candidates }] = await Promise.all([
+      evaluateStudentAiAccess(caller, { action: imageMatch ? "vision" : "chat" }),
+      resolveControlledStudentAiProviders(),
+    ]);
 
     if (!accessStatus.allowed) {
       const httpStatus = accessStatus.code === "AI_PREMIUM_REQUIRED" ? 402 : 403;
@@ -146,7 +148,6 @@ router.post("/chat", requireAuth, async (req: Request, res: Response) => {
       return;
     }
 
-    const { settings, candidates } = await resolveControlledStudentAiProviders();
     if (candidates.length === 0) {
       res.status(500).json({ error: "No active AI provider with API key is configured" });
       return;
@@ -257,6 +258,167 @@ router.post("/chat", requireAuth, async (req: Request, res: Response) => {
   } catch (error: any) {
     req.log?.error({ err: error }, "AI chat error");
     res.status(500).json({ error: "AI chat failed", details: error.message });
+  }
+});
+
+// ── POST /chat/stream (real-time SSE token streaming — never leaks raw JSON) ─
+router.post("/chat/stream", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const {
+      message,
+      systemPrompt = "You are a helpful AI assistant.",
+      history,
+      imageUrl,
+    } = (req.body || {}) as {
+      message?: string;
+      systemPrompt?: string;
+      history?: IncomingHistoryTurn[];
+      imageUrl?: string;
+    };
+
+    const cleanMessage = typeof message === "string" ? message.trim() : "";
+    if (!cleanMessage) {
+      res.status(400).json({ error: "Missing 'message' in request body" });
+      return;
+    }
+
+    const imageMatch =
+      typeof imageUrl === "string"
+        ? imageUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s)
+        : null;
+
+    const caller = (req as any).user;
+    const [accessStatus, { settings, candidates }] = await Promise.all([
+      evaluateStudentAiAccess(caller, { action: imageMatch ? "vision" : "chat" }),
+      resolveControlledStudentAiProviders(),
+    ]);
+
+    if (!accessStatus.allowed) {
+      const httpStatus = accessStatus.code === "AI_PREMIUM_REQUIRED" ? 402 : 403;
+      res.status(httpStatus).json({
+        error: accessStatus.reason || "AI access is restricted by administrator.",
+        code: accessStatus.code,
+        aiStatus: accessStatus,
+      });
+      return;
+    }
+
+    if (candidates.length === 0) {
+      res.status(500).json({ error: "No active AI provider with API key is configured" });
+      return;
+    }
+
+    const userPrompt = formatConversationPrompt(cleanMessage, history);
+    const maxTokens = Math.min(8192, Math.max(500, settings.maxTokens || 3000));
+
+    // Configure anti-buffering SSE headers so chunks arrive instantly
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    const abortController = new AbortController();
+    let clientClosed = false;
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+        abortController.abort();
+      }
+    });
+
+    const writeEvent = (payload: Record<string, unknown>) => {
+      if (clientClosed || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      if (typeof (res as any).flush === "function") {
+        try { (res as any).flush(); } catch {}
+      }
+    };
+
+    let lastErr: any = null;
+    for (const candidate of candidates) {
+      if (clientClosed) return;
+      let emittedAny = false;
+      try {
+        const result = await streamAIWithTokens({
+          token: candidate.token,
+          model: candidate.model,
+          providerType: candidate.providerType,
+          systemPrompt,
+          userPrompt,
+          temperature: 0.65,
+          maxTokens,
+          customBaseUrl: candidate.customBaseUrl,
+          imageMimeType: imageMatch?.[1],
+          imageBase64Data: imageMatch?.[2],
+          signal: abortController.signal,
+          onChunk: (text) => {
+            if (!text || clientClosed) return;
+            emittedAny = true;
+            writeEvent({ delta: text });
+          },
+        });
+
+        const replyText = String(result?.content || "").trim();
+        if (replyText) {
+          const dailyUsedAfter = accessStatus.dailyUsed + 1;
+          const dailyRemainingAfter =
+            accessStatus.dailyLimit !== null
+              ? Math.max(0, accessStatus.dailyLimit - dailyUsedAfter)
+              : null;
+
+          // Send completion event before recording analytics so UI finishes immediately
+          writeEvent({
+            done: true,
+            usage: {
+              dailyLimit: accessStatus.dailyLimit,
+              dailyUsed: dailyUsedAfter,
+              dailyRemaining: dailyRemainingAfter,
+            },
+          });
+          res.end();
+
+          recordStudentAiUsage({
+            caller,
+            action: imageMatch ? "vision" : "chat",
+            providerId: candidate.id,
+            providerType: candidate.providerType,
+            model: result.modelUsed || candidate.model,
+            promptTokens: Number(result.promptTokens || 0),
+            completionTokens: Number(result.completionTokens || 0),
+            hasImage: Boolean(imageMatch),
+          }).catch(() => {});
+          return;
+        }
+      } catch (err: any) {
+        lastErr = err;
+        if (clientClosed) return;
+        if (emittedAny) {
+          // Avoid mixing output from two providers after text has already streamed
+          writeEvent({ done: true, partial: true });
+          res.end();
+          return;
+        }
+        req.log?.warn?.(
+          { providerId: candidate.id, providerType: candidate.providerType, err: err?.message },
+          "Streaming chat provider attempt failed, trying next candidate",
+        );
+      }
+    }
+
+    writeEvent({
+      error: lastErr?.message || "All configured AI providers failed to respond",
+      code: "AI_STREAM_FAILED",
+    });
+    res.end();
+  } catch (error: any) {
+    req.log?.error({ err: error }, "AI chat stream error");
+    if (!res.headersSent) {
+      res.status(500).json({ error: "AI chat stream failed", details: error.message });
+    } else if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify({ error: error?.message || "AI chat stream failed" })}\n\n`);
+      res.end();
+    }
   }
 });
 

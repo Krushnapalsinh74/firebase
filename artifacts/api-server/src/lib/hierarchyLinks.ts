@@ -24,19 +24,90 @@ export function idListContains(list: unknown, targetId: string | number): boolea
   return list.some((item) => String(item) === target);
 }
 
+const TAXONOMY_CACHE_TTL_MS = 5 * 60 * 1000;
+const taxonomyDocCache = new Map<string, { data: Record<string, any> | null; expiresAt: number }>();
+
+/**
+ * Fetches documents from a taxonomy collection (boards, standards, subjects,
+ * chapters, topics) by ID using a short-lived in-memory cache + batched reads.
+ */
+export async function getDocsByIdsCached(
+  collection: string,
+  ids: Array<string | number | null | undefined>,
+): Promise<Map<string, Record<string, any> | null>> {
+  const result = new Map<string, Record<string, any> | null>();
+  const uniqueIds = Array.from(
+    new Set(
+      ids
+        .map((id) => String(id ?? "").trim())
+        .filter((s) => s.length > 0),
+    ),
+  );
+  if (uniqueIds.length === 0) return result;
+
+  const now = Date.now();
+  const missing: string[] = [];
+  for (const id of uniqueIds) {
+    const key = `${collection}:${id}`;
+    const hit = taxonomyDocCache.get(key);
+    if (hit && hit.expiresAt > now) {
+      result.set(id, hit.data);
+    } else {
+      missing.push(id);
+    }
+  }
+
+  if (missing.length > 0) {
+    const refs = missing.map((id) => firestore.collection(collection).doc(id));
+    let snaps: FirebaseFirestore.DocumentSnapshot[] = [];
+    try {
+      snaps = typeof (firestore as any).getAll === "function"
+        ? await firestore.getAll(...refs)
+        : await Promise.all(refs.map((r) => r.get()));
+    } catch {
+      snaps = await Promise.all(
+        refs.map((r) => r.get().catch(() => null as unknown as FirebaseFirestore.DocumentSnapshot)),
+      );
+    }
+    const expiresAt = Date.now() + TAXONOMY_CACHE_TTL_MS;
+    missing.forEach((id, i) => {
+      const snap = snaps[i];
+      const data = snap && snap.exists ? ((snap.data() as Record<string, any>) ?? null) : null;
+      taxonomyDocCache.set(`${collection}:${id}`, { data, expiresAt });
+      result.set(id, data);
+    });
+  }
+
+  return result;
+}
+
+export function invalidateTaxonomyDocCache(collection?: string, id?: string | number): void {
+  if (!collection) {
+    taxonomyDocCache.clear();
+    return;
+  }
+  if (id !== undefined && id !== null) {
+    taxonomyDocCache.delete(`${collection}:${String(id)}`);
+    return;
+  }
+  const prefix = `${collection}:`;
+  for (const k of Array.from(taxonomyDocCache.keys())) {
+    if (k.startsWith(prefix)) taxonomyDocCache.delete(k);
+  }
+}
+
 async function runInChunks<T>(
   values: Array<string | number>,
   chunkSize: number,
   runner: (chunk: Array<string | number>) => Promise<T[]>,
 ): Promise<T[]> {
   if (values.length === 0) return [];
-  const results: T[] = [];
+  const chunks: Array<Array<string | number>> = [];
   for (let i = 0; i < values.length; i += chunkSize) {
-    const chunk = values.slice(i, i + chunkSize);
-    const rows = await runner(chunk);
-    results.push(...rows);
+    chunks.push(values.slice(i, i + chunkSize));
   }
-  return results;
+  const batches = await Promise.all(chunks.map((chunk) => runner(chunk)));
+  return batches.flat();
 }
 
 export async function querySubjectsForStandards(

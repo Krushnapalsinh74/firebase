@@ -87,7 +87,19 @@ export function getTodayDateKeyIST(): string {
   }
 }
 
+const AI_SETTINGS_CACHE_TTL_MS = 30_000;
+let _studentAiSettingsCache: { value: StudentAiSettings; expiresAt: number } | null = null;
+let _aiProvidersCache: { value: any[]; expiresAt: number } | null = null;
+
+export function invalidateStudentAiCache(): void {
+  _studentAiSettingsCache = null;
+  _aiProvidersCache = null;
+}
+
 export async function getStudentAiSettings(): Promise<StudentAiSettings> {
+  if (_studentAiSettingsCache && _studentAiSettingsCache.expiresAt > Date.now()) {
+    return _studentAiSettingsCache.value;
+  }
   const docSnap = await firestore.collection("settings").doc("student_ai").get().catch(() => null);
   const raw = docSnap?.exists ? (docToObj(docSnap) as any) : {};
 
@@ -103,7 +115,7 @@ export async function getStudentAiSettings(): Promise<StudentAiSettings> {
       ? providerModeRaw
       : "auto";
 
-  return {
+  const settings: StudentAiSettings = {
     aiEnabled: raw?.aiEnabled !== false,
     accessMode,
     allowVision: raw?.allowVision !== false,
@@ -120,29 +132,34 @@ export async function getStudentAiSettings(): Promise<StudentAiSettings> {
     encryptedCustomApiKey: String(raw?.encryptedCustomApiKey || ""),
     updatedAt: raw?.updatedAt ?? null,
   };
+  _studentAiSettingsCache = { value: settings, expiresAt: Date.now() + AI_SETTINGS_CACHE_TTL_MS };
+  return settings;
 }
 
 export async function evaluateStudentAiAccess(
   caller: { userId?: number | string; email?: string; role?: string } | undefined,
   opts: { action?: "chat" | "vision" | "quiz_gen" } = {},
 ): Promise<StudentAiStatusResult> {
-  const settings = await getStudentAiSettings();
   const dateKey = getTodayDateKeyIST();
   const role = String(caller?.role || "").toLowerCase();
   const isPrivileged = role === "admin" || role === "superadmin" || role === "subadmin";
 
-  // Read current daily usage counter
   const usageDocId = caller?.userId ? String(caller.userId) : caller?.email ? String(caller.email).trim().toLowerCase() : "";
+
+  // Fetch settings, usage counter, and active plan concurrently
+  const [settings, usageSnap, planEntry] = await Promise.all([
+    getStudentAiSettings(),
+    usageDocId ? firestore.collection("student_ai_usage").doc(usageDocId).get().catch(() => null) : Promise.resolve(null),
+    !isPrivileged && caller ? findLatestUserPlanDoc(caller.userId, caller.email) : Promise.resolve(null),
+  ]);
+
   let dailyUsed = 0;
   let totalUsed = 0;
-  if (usageDocId) {
-    const usageSnap = await firestore.collection("student_ai_usage").doc(usageDocId).get().catch(() => null);
-    if (usageSnap?.exists) {
-      const u = usageSnap.data() || {};
-      totalUsed = Math.max(0, Number(u.totalCount || 0));
-      if (String(u.dateKey || "") === dateKey) {
-        dailyUsed = Math.max(0, Number(u.dailyCount || 0));
-      }
+  if (usageSnap?.exists) {
+    const u = usageSnap.data() || {};
+    totalUsed = Math.max(0, Number(u.totalCount || 0));
+    if (String(u.dateKey || "") === dateKey) {
+      dailyUsed = Math.max(0, Number(u.dailyCount || 0));
     }
   }
 
@@ -153,7 +170,6 @@ export async function evaluateStudentAiAccess(
   let planName: string | null = null;
 
   if (!isPrivileged && caller) {
-    const planEntry = await findLatestUserPlanDoc(caller.userId, caller.email);
     if (planEntry?.data) {
       const p = planEntry.data;
       const expireAtIso = toIsoString(p.expireAt);
@@ -344,12 +360,20 @@ export async function resolveControlledStudentAiProviders(): Promise<{
   settings: StudentAiSettings;
   candidates: StudentAiProviderCandidate[];
 }> {
-  const [settings, providersSnap] = await Promise.all([
-    getStudentAiSettings(),
-    firestore.collection("aiProviders").get(),
-  ]);
+  const getProvidersRows = async (): Promise<any[]> => {
+    if (_aiProvidersCache && _aiProvidersCache.expiresAt > Date.now()) {
+      return _aiProvidersCache.value;
+    }
+    const providersSnap = await firestore.collection("aiProviders").get();
+    const list = snapshotToArr(providersSnap) as any[];
+    _aiProvidersCache = { value: list, expiresAt: Date.now() + AI_SETTINGS_CACHE_TTL_MS };
+    return list;
+  };
 
-  const rows = snapshotToArr(providersSnap) as any[];
+  const [settings, rows] = await Promise.all([
+    getStudentAiSettings(),
+    getProvidersRows(),
+  ]);
   const dbProviders: Array<StudentAiProviderCandidate & { isActive: boolean; isDefault: boolean }> = rows
     .map((p) => {
       const rawEnc = p.encryptedToken || p.apiKey || "";

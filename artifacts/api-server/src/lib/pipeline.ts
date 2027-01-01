@@ -181,6 +181,7 @@ export interface AICallResult {
   promptTokens: number;
   completionTokens: number;
   finishReason: string;
+  modelUsed?: string;
 }
 
 const geminiModelsCache = new Map<string, { models: string[]; ts: number }>();
@@ -859,6 +860,364 @@ export async function callAIWithTokens(
   }
 
   return { content, promptTokens: pt, completionTokens: ct, finishReason };
+}
+
+export interface StreamAIOptions {
+  token: string;
+  model: string;
+  providerType: string;
+  systemPrompt: string;
+  userPrompt: string;
+  temperature?: number;
+  maxTokens?: number;
+  customBaseUrl?: string;
+  timeoutMs?: number;
+  imageMimeType?: string;
+  imageBase64Data?: string;
+  onChunk: (text: string) => void;
+  signal?: AbortSignal;
+}
+
+async function consumeSseStream(
+  response: Response,
+  onDataPayload: (payload: string) => void,
+): Promise<void> {
+  if (!response.body) return;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  const flushLines = (raw: string) => {
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || !trimmed.startsWith("data:")) continue;
+      const payload = trimmed.slice(5).trim();
+      if (!payload || payload === "[DONE]") continue;
+      onDataPayload(payload);
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lastNewline = buffer.lastIndexOf("\n");
+    if (lastNewline >= 0) {
+      const complete = buffer.slice(0, lastNewline);
+      buffer = buffer.slice(lastNewline + 1);
+      flushLines(complete);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    flushLines(buffer);
+  }
+}
+
+export async function streamAIWithTokens(opts: StreamAIOptions): Promise<AICallResult> {
+  const {
+    token,
+    model,
+    providerType,
+    systemPrompt,
+    userPrompt,
+    temperature = 0.65,
+    maxTokens = 3000,
+    customBaseUrl,
+    timeoutMs = 120_000,
+    imageMimeType,
+    imageBase64Data,
+    onChunk,
+    signal,
+  } = opts;
+
+  const cleanToken = (token || "").trim().replace(/^["']|["']$/g, "");
+  if (!cleanToken && providerType !== "custom_local") {
+    throw new Error("AI Provider has no API key or token configured.");
+  }
+
+  let combinedContent = "";
+  let promptTokens = 0;
+  let completionTokens = 0;
+  let finishReason = "stop";
+
+  const emit = (text: string) => {
+    if (!text) return;
+    combinedContent += text;
+    onChunk(text);
+  };
+
+  const buildSignal = () => {
+    const timeoutSig = AbortSignal.timeout(timeoutMs);
+    if (!signal) return timeoutSig;
+    if (typeof (AbortSignal as any).any === "function") {
+      return (AbortSignal as any).any([signal, timeoutSig]);
+    }
+    return timeoutSig;
+  };
+
+  // Fallback for browser/stealth providers that cannot stream natively
+  if (providerType === "local_stealth" || providerType === "browser_web") {
+    const res = await callAIWithTokens(
+      cleanToken,
+      model,
+      providerType,
+      systemPrompt,
+      userPrompt,
+      temperature,
+      maxTokens,
+      false,
+      customBaseUrl,
+      timeoutMs,
+    );
+    emit(res.content);
+    return res;
+  }
+
+  if (providerType === "gemini") {
+    let cleanModel = (model || "gemini-3.5-flash-lite").replace(/^models\//, "").trim();
+    if (
+      !cleanModel ||
+      cleanModel === "Gemini" ||
+      cleanModel === "gemini" ||
+      cleanModel === "Gemini Web" ||
+      cleanModel === "Gemini Flash" ||
+      /gemini-(1\.0|1\.5|2\.0)/i.test(cleanModel)
+    ) {
+      cleanModel = "gemini-3.5-flash-lite";
+    }
+
+    const userParts: any[] = [{ text: userPrompt }];
+    if (imageMimeType && imageBase64Data) {
+      userParts.push({ inlineData: { mimeType: imageMimeType, data: imageBase64Data } });
+    }
+
+    const tryStream = async (m: string) => {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:streamGenerateContent?alt=sse&key=${encodeURIComponent(cleanToken)}`;
+      const body: any = {
+        contents: [{ role: "user", parts: userParts }],
+        generationConfig: {
+          temperature,
+          maxOutputTokens: Math.max(1024, maxTokens),
+        },
+      };
+      if (systemPrompt) {
+        body.systemInstruction = { parts: [{ text: systemPrompt }] };
+      }
+      return fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": cleanToken,
+          Accept: "text/event-stream",
+        },
+        body: JSON.stringify(body),
+        signal: buildSignal(),
+      });
+    };
+
+    let response = await tryStream(cleanModel);
+    if (response.status === 404) {
+      const errBody = await response.clone().text().catch(() => "");
+      const suggested = extractSuggestedModelFrom404(errBody);
+      const liveModels = await discoverLiveGeminiModels(cleanToken);
+      const candidates = Array.from(
+        new Set([suggested, ...liveModels, "gemini-3.5-flash-lite", "gemini-3.5-flash"].filter((m): m is string => Boolean(m) && m !== cleanModel)),
+      ).slice(0, 3);
+      for (const altModel of candidates) {
+        response = await tryStream(altModel);
+        if (response.status !== 404) {
+          cleanModel = altModel;
+          break;
+        }
+      }
+    }
+
+    if (!response.ok) {
+      const err = await response.text().catch(() => "");
+      throw new Error(`Gemini stream error ${response.status}: ${err.slice(0, 240)}`);
+    }
+
+    const contentType = response.headers.get("content-type") || "";
+    if (contentType.includes("text/event-stream")) {
+      await consumeSseStream(response, (payload) => {
+        try {
+          const data = JSON.parse(payload);
+          const parts: any[] = data?.candidates?.[0]?.content?.parts || [];
+          for (const p of parts) {
+            if (!p?.thought && typeof p?.text === "string" && p.text) {
+              emit(p.text);
+            }
+          }
+          if (data?.usageMetadata) {
+            promptTokens = Number(data.usageMetadata.promptTokenCount || promptTokens);
+            completionTokens = Number(data.usageMetadata.candidatesTokenCount || completionTokens);
+          }
+          const fr = data?.candidates?.[0]?.finishReason;
+          if (fr) finishReason = String(fr).toLowerCase();
+        } catch {
+          // Ignore malformed partial SSE JSON frame
+        }
+      });
+    } else {
+      const data: any = await response.json().catch(() => ({}));
+      const parts: any[] = data?.candidates?.[0]?.content?.parts || [];
+      const text = parts
+        .filter((p) => !p?.thought && typeof p?.text === "string")
+        .map((p) => p.text)
+        .join("");
+      emit(text);
+      promptTokens = Number(data?.usageMetadata?.promptTokenCount || 0);
+      completionTokens = Number(data?.usageMetadata?.candidatesTokenCount || 0);
+      if (data?.candidates?.[0]?.finishReason) {
+        finishReason = String(data.candidates[0].finishReason).toLowerCase();
+      }
+    }
+
+    return { content: combinedContent, promptTokens, completionTokens, finishReason, modelUsed: cleanModel };
+  }
+
+  if (providerType === "anthropic") {
+    const userContent: any =
+      imageMimeType && imageBase64Data
+        ? [
+            { type: "image", source: { type: "base64", media_type: imageMimeType, data: imageBase64Data } },
+            { type: "text", text: userPrompt },
+          ]
+        : userPrompt;
+
+    const response = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": cleanToken,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: maxTokens,
+        system: systemPrompt,
+        messages: [{ role: "user", content: userContent }],
+        temperature,
+        stream: true,
+      }),
+      signal: buildSignal(),
+    });
+
+    if (!response.ok) {
+      const err = await response.text().catch(() => "");
+      throw new Error(`Anthropic stream error ${response.status}: ${err.slice(0, 240)}`);
+    }
+
+    const contentType = response.headers.get("content-type") || "";
+    if (contentType.includes("text/event-stream")) {
+      await consumeSseStream(response, (payload) => {
+        try {
+          const ev = JSON.parse(payload);
+          if (ev?.type === "content_block_delta" && ev?.delta?.type === "text_delta" && typeof ev.delta.text === "string") {
+            emit(ev.delta.text);
+          } else if (ev?.type === "message_start" && ev?.message?.usage?.input_tokens) {
+            promptTokens = Number(ev.message.usage.input_tokens);
+          } else if (ev?.type === "message_delta") {
+            if (ev?.usage?.output_tokens) completionTokens = Number(ev.usage.output_tokens);
+            if (ev?.delta?.stop_reason) finishReason = String(ev.delta.stop_reason);
+          }
+        } catch {
+          // Ignore malformed SSE frame
+        }
+      });
+    } else {
+      const data: any = await response.json().catch(() => ({}));
+      const text = data?.content?.find((c: any) => c.type === "text")?.text || "";
+      emit(text);
+      promptTokens = Number(data?.usage?.input_tokens || 0);
+      completionTokens = Number(data?.usage?.output_tokens || 0);
+      finishReason = data?.stop_reason || "stop";
+    }
+
+    return { content: combinedContent, promptTokens, completionTokens, finishReason, modelUsed: model };
+  }
+
+  // OpenAI-compatible streaming (Groq, OpenAI, GitHub Models, DeepSeek, Mistral, Together, OpenRouter, custom Ollama)
+  let endpoint = customBaseUrl?.trim()
+    ? customBaseUrl.trim().replace(/\/+$/, "")
+    : OPENAI_COMPAT_ENDPOINTS[providerType] ?? OPENAI_COMPAT_ENDPOINTS.github_models;
+  if (customBaseUrl?.trim() && !endpoint.endsWith("/chat/completions")) {
+    endpoint += endpoint.endsWith("/v1") ? "/chat/completions" : "/v1/chat/completions";
+  }
+
+  const effectiveModel =
+    imageBase64Data && providerType === "groq" && !/vision|scout|maverick|qwen/i.test(model)
+      ? "meta-llama/llama-4-scout-17b-16e-instruct"
+      : model;
+
+  const userMessageContent: any =
+    imageMimeType && imageBase64Data
+      ? [
+          { type: "text", text: userPrompt },
+          { type: "image_url", image_url: { url: `data:${imageMimeType};base64,${imageBase64Data}` } },
+        ]
+      : userPrompt;
+
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "text/event-stream",
+  };
+  if (cleanToken && cleanToken !== "browser_session" && cleanToken !== "local_no_auth") {
+    headers["Authorization"] = `Bearer ${cleanToken}`;
+  }
+
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      model: effectiveModel,
+      messages: [
+        ...(systemPrompt ? [{ role: "system", content: systemPrompt }] : []),
+        { role: "user", content: userMessageContent },
+      ],
+      max_tokens: maxTokens,
+      temperature,
+      stream: true,
+    }),
+    signal: buildSignal(),
+  });
+
+  if (!response.ok) {
+    const err = await response.text().catch(() => "");
+    throw new Error(`AI stream error (${providerType}) ${response.status}: ${err.slice(0, 240)}`);
+  }
+
+  const contentType = response.headers.get("content-type") || "";
+  if (contentType.includes("text/event-stream")) {
+    await consumeSseStream(response, (payload) => {
+      try {
+        const chunk = JSON.parse(payload);
+        const delta = chunk?.choices?.[0]?.delta?.content;
+        if (typeof delta === "string" && delta) {
+          emit(delta);
+        }
+        const fr = chunk?.choices?.[0]?.finish_reason;
+        if (fr) finishReason = String(fr);
+        if (chunk?.usage) {
+          promptTokens = Number(chunk.usage.prompt_tokens || promptTokens);
+          completionTokens = Number(chunk.usage.completion_tokens || completionTokens);
+        }
+      } catch {
+        // Ignore malformed SSE frame
+      }
+    });
+  } else {
+    const data: any = await response.json().catch(() => ({}));
+    const text = data?.choices?.[0]?.message?.content ?? "";
+    emit(typeof text === "string" ? text : "");
+    promptTokens = Number(data?.usage?.prompt_tokens || 0);
+    completionTokens = Number(data?.usage?.completion_tokens || 0);
+    finishReason = data?.choices?.[0]?.finish_reason || "stop";
+  }
+
+  return { content: combinedContent, promptTokens, completionTokens, finishReason, modelUsed: effectiveModel };
 }
 
 // ─── Tolerant JSON Parser ────────────────────────────────────────────────────

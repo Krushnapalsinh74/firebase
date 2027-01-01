@@ -59,11 +59,18 @@ export async function findLatestUserPlanDoc(
 ): Promise<{ ref: FirebaseFirestore.DocumentReference; data: any } | null> {
   const docsMap = new Map<string, { ref: FirebaseFirestore.DocumentReference; data: any }>();
 
-  for (const cand of normalizeIdCandidates(userId)) {
-    const snap = await firestore.collection("user_plans").where("userId", "==", cand).get();
-    snap.docs.forEach((d) => {
-      docsMap.set(d.id, { ref: d.ref, data: { id: d.id, ...docToObj(d) } });
-    });
+  const candidates = normalizeIdCandidates(userId);
+  if (candidates.length > 0) {
+    const snaps = await Promise.all(
+      candidates.map((cand) =>
+        firestore.collection("user_plans").where("userId", "==", cand).get(),
+      ),
+    );
+    snaps.forEach((snap) =>
+      snap.docs.forEach((d) => {
+        docsMap.set(d.id, { ref: d.ref, data: { id: d.id, ...docToObj(d) } });
+      }),
+    );
   }
 
   if (docsMap.size === 0 && email) {
@@ -93,13 +100,20 @@ export async function fetchPaidOrdersForUser(
 ): Promise<any[]> {
   const map = new Map<string, any>();
 
-  for (const cand of normalizeIdCandidates(userId)) {
-    const snap = await firestore
-      .collection("orders")
-      .where("userId", "==", cand)
-      .where("status", "==", "paid")
-      .get();
-    snap.docs.forEach((d) => map.set(d.id, { id: d.id, ...docToObj(d) }));
+  const candidates = normalizeIdCandidates(userId);
+  if (candidates.length > 0) {
+    const snaps = await Promise.all(
+      candidates.map((cand) =>
+        firestore
+          .collection("orders")
+          .where("userId", "==", cand)
+          .where("status", "==", "paid")
+          .get(),
+      ),
+    );
+    snaps.forEach((snap) =>
+      snap.docs.forEach((d) => map.set(d.id, { id: d.id, ...docToObj(d) })),
+    );
   }
 
   if (map.size === 0 && email) {
@@ -126,9 +140,16 @@ export async function fetchUsageLogsForUser(
 ): Promise<UsageLogRecord[]> {
   const map = new Map<string, any>();
 
-  for (const cand of normalizeIdCandidates(userId)) {
-    const snap = await firestore.collection("plan_usage_logs").where("userId", "==", cand).get();
-    snap.docs.forEach((d) => map.set(d.id, { id: d.id, ...docToObj(d) }));
+  const candidates = normalizeIdCandidates(userId);
+  if (candidates.length > 0) {
+    const snaps = await Promise.all(
+      candidates.map((cand) =>
+        firestore.collection("plan_usage_logs").where("userId", "==", cand).get(),
+      ),
+    );
+    snaps.forEach((snap) =>
+      snap.docs.forEach((d) => map.set(d.id, { id: d.id, ...docToObj(d) })),
+    );
   }
 
   if (map.size === 0 && email) {

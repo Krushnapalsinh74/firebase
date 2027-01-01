@@ -14,30 +14,75 @@ import {
 } from "../lib/questionSeen.js";
 import {
   fetchQuestionsForHierarchyFilter,
+  getDocsByIdsCached,
   idListContains,
   querySubjectsForStandards,
 } from "../lib/hierarchyLinks.js";
 
 const router = Router();
 
+const PORTAL_POOL_TTL_MS = 30_000;
+let _portalPoolCache: {
+  expiresAt: number;
+  boards?: any[];
+  standards?: any[];
+  subjects: any[];
+  chapters: any[];
+  topics: any[];
+  questions: any[];
+} | null = null;
+let _portalPoolInflight: Promise<{
+  subjects: any[];
+  chapters: any[];
+  topics: any[];
+  questions: any[];
+}> | null = null;
+
+async function loadStudentPortalPool() {
+  if (_portalPoolCache && _portalPoolCache.expiresAt > Date.now()) {
+    return _portalPoolCache;
+  }
+  if (_portalPoolInflight) return _portalPoolInflight;
+
+  _portalPoolInflight = (async () => {
+    try {
+      const [subjectsSnap, chaptersSnap, topicsSnap, questionsSnap] = await Promise.all([
+        firestore.collection("subjects").get(),
+        firestore.collection("chapters").get(),
+        firestore.collection("topics").get(),
+        firestore.collection("questions").get(),
+      ]);
+      const data = {
+        expiresAt: Date.now() + PORTAL_POOL_TTL_MS,
+        subjects: snapshotToArr(subjectsSnap) as any[],
+        chapters: snapshotToArr(chaptersSnap) as any[],
+        topics: snapshotToArr(topicsSnap) as any[],
+        questions: snapshotToArr(questionsSnap) as any[],
+      };
+      _portalPoolCache = data;
+      return data;
+    } finally {
+      _portalPoolInflight = null;
+    }
+  })();
+  return _portalPoolInflight;
+}
+
 // ── 1. Student / Public Bootstrap (All taxonomies in 1 fast call) ────────────
 router.get("/student/bootstrap", async (req, res) => {
   try {
-    const [boardsSnap, standardsSnap, subjectsSnap, chaptersSnap, topicsSnap, questionsCountSnap] = await Promise.all([
+    const [boardsSnap, standardsSnap, pool] = await Promise.all([
       firestore.collection("boards").where("isActive", "==", true).get().catch(() => firestore.collection("boards").get()),
       firestore.collection("standards").where("isActive", "==", true).get().catch(() => firestore.collection("standards").get()),
-      firestore.collection("subjects").where("isActive", "==", true).get().catch(() => firestore.collection("subjects").get()),
-      firestore.collection("chapters").where("isActive", "==", true).get().catch(() => firestore.collection("chapters").get()),
-      firestore.collection("topics").where("isActive", "==", true).get().catch(() => firestore.collection("topics").get()),
-      firestore.collection("questions").get(),
+      loadStudentPortalPool(),
     ]);
 
     const boards = snapshotToArr(boardsSnap);
     const standards = snapshotToArr(standardsSnap);
-    const subjects = snapshotToArr(subjectsSnap);
-    const chapters = snapshotToArr(chaptersSnap);
-    const topics = snapshotToArr(topicsSnap);
-    const totalQuestions = questionsCountSnap.size;
+    const subjects = pool.subjects.filter((s: any) => s.isActive !== false);
+    const chapters = pool.chapters.filter((c: any) => c.isActive !== false);
+    const topics = pool.topics.filter((t: any) => t.isActive !== false);
+    const totalQuestions = pool.questions.length;
 
     res.json({
       boards,
@@ -486,44 +531,46 @@ router.get("/student/questions", requireAuth, async (req, res) => {
       });
     }
 
-    // Enrich with names
-    const enriched = await Promise.all(
-      paged.map(async (q) => {
-        const [subDoc, chapDoc] = await Promise.all([
-          q.subjectId ? firestore.collection("subjects").doc(String(q.subjectId)).get().catch(() => null) : null,
-          q.chapterId ? firestore.collection("chapters").doc(String(q.chapterId)).get().catch(() => null) : null,
-        ]);
-        return {
-          ...q,
-          questionCode: getQuestionCode(q),
-          subjectName: subDoc?.exists ? subDoc.data()?.name : null,
-          chapterName: chapDoc?.exists ? chapDoc.data()?.name : null,
-        };
-      })
-    );
+    // Enrich with names using cached batch lookups
+    const [subjectMap, chapterMap] = await Promise.all([
+      getDocsByIdsCached("subjects", paged.map((q) => q.subjectId)),
+      getDocsByIdsCached("chapters", paged.map((q) => q.chapterId)),
+    ]);
+    const enriched = paged.map((q) => ({
+      ...q,
+      questionCode: getQuestionCode(q),
+      subjectName: q.subjectId != null ? (subjectMap.get(String(q.subjectId))?.name ?? null) : null,
+      chapterName: q.chapterId != null ? (chapterMap.get(String(q.chapterId))?.name ?? null) : null,
+    }));
 
     if (allSeen) {
       res.setHeader("X-All-Seen", "1");
     }
 
+    const shouldConsumeQuota = Boolean(!isPrivileged && planCheck && !planCheck.bypass && enriched.length > 0);
+    const shouldMarkSeen = Boolean(!isPrivileged && caller?.userId && enriched.length > 0);
     let quota: any = null;
-    if (!isPrivileged && planCheck && !planCheck.bypass && enriched.length > 0) {
-      quota = await consumeQuestionQuota({
-        caller,
-        planRef: planCheck.planRef,
-        servedCount: enriched.length,
-        action: "student_questions",
-        subjectId: Array.from(resolvedSubjectIds)[0] ?? subjectId ?? null,
-        chapterId: chapterId ?? null,
-        topicId: topicId ?? null,
-      });
-    }
-
-    if (!isPrivileged && caller?.userId && enriched.length > 0) {
-      await markQuestionsSeenByTopic({
-        userId: caller.userId,
-        questions: enriched,
-      });
+    if (shouldConsumeQuota || shouldMarkSeen) {
+      const [usage] = await Promise.all([
+        shouldConsumeQuota
+          ? consumeQuestionQuota({
+              caller,
+              planRef: planCheck!.planRef,
+              servedCount: enriched.length,
+              action: "student_questions",
+              subjectId: Array.from(resolvedSubjectIds)[0] ?? subjectId ?? null,
+              chapterId: chapterId ?? null,
+              topicId: topicId ?? null,
+            })
+          : Promise.resolve(null),
+        shouldMarkSeen
+          ? markQuestionsSeenByTopic({
+              userId: caller.userId,
+              questions: enriched,
+            })
+          : Promise.resolve(null),
+      ]);
+      quota = usage;
     }
 
     res.json({
@@ -653,18 +700,15 @@ router.get("/student/curriculum-tree", async (req, res) => {
   try {
     const { boardId, standardId } = req.query as Record<string, string>;
 
-    const [subjects, chaptersSnap, topicsSnap, questionsSnap] = await Promise.all([
-      standardId
-        ? querySubjectsForStandards([standardId])
-        : firestore.collection("subjects").get().then((s) => snapshotToArr(s) as any[]),
-      firestore.collection("chapters").get(),
-      firestore.collection("topics").get(),
-      firestore.collection("questions").get(),
-    ]);
-
-    const allChapters = snapshotToArr(chaptersSnap) as any[];
-    const allTopics = snapshotToArr(topicsSnap) as any[];
-    const allQuestions = snapshotToArr(questionsSnap) as any[];
+    const pool = await loadStudentPortalPool();
+    const subjects = standardId
+      ? pool.subjects.filter(
+          (s) => String(s.standardId) === String(standardId) || idListContains(s.linkedStandardIds, standardId),
+        )
+      : pool.subjects;
+    const allChapters = pool.chapters;
+    const allTopics = pool.topics;
+    const allQuestions = pool.questions;
 
     // Build question count lookup by chapterId and subjectId
     const countByChapter: Record<string, number> = {};
@@ -922,17 +966,11 @@ router.get("/student/home-curriculum", async (req, res) => {
   try {
     const { boardId, standardId } = req.query as Record<string, string>;
 
-    const [subjectsSnap, chaptersSnap, topicsSnap, questionsSnap] = await Promise.all([
-      firestore.collection("subjects").get(),
-      firestore.collection("chapters").get(),
-      firestore.collection("topics").get(),
-      firestore.collection("questions").get(),
-    ]);
-
-    let subjects = snapshotToArr(subjectsSnap).filter((s: any) => s.isActive !== false) as any[];
-    const chapters = snapshotToArr(chaptersSnap).filter((c: any) => c.isActive !== false) as any[];
-    const topics = snapshotToArr(topicsSnap).filter((t: any) => t.isActive !== false) as any[];
-    const questions = snapshotToArr(questionsSnap).filter((q: any) => q.isActive !== false) as any[];
+    const pool = await loadStudentPortalPool();
+    let subjects = pool.subjects.filter((s: any) => s.isActive !== false);
+    const chapters = pool.chapters.filter((c: any) => c.isActive !== false);
+    const topics = pool.topics.filter((t: any) => t.isActive !== false);
+    const questions = pool.questions.filter((q: any) => q.isActive !== false);
 
     if (standardId) {
       subjects = subjects.filter(
@@ -1036,17 +1074,11 @@ router.post("/student/test-pool-summary", async (req, res) => {
       topicIds?: Array<number | string>;
     };
 
-    const [subjectsSnap, chaptersSnap, topicsSnap, questionsSnap] = await Promise.all([
-      firestore.collection("subjects").get(),
-      firestore.collection("chapters").get(),
-      firestore.collection("topics").get(),
-      firestore.collection("questions").get(),
-    ]);
-
-    const subjects = snapshotToArr(subjectsSnap) as any[];
-    const chapters = snapshotToArr(chaptersSnap) as any[];
-    const topics = snapshotToArr(topicsSnap) as any[];
-    const allQuestions = snapshotToArr(questionsSnap) as any[];
+    const pool = await loadStudentPortalPool();
+    const subjects = pool.subjects;
+    const chapters = pool.chapters;
+    const topics = pool.topics;
+    const allQuestions = pool.questions;
 
     const subIdsStr = subjectIds.map(String);
     const topIdsStr = topicIds.map(String);
@@ -1210,17 +1242,11 @@ router.post("/student/generate-live-test", requireAuth, async (req, res) => {
       durationMinutes?: number;
     };
 
-    const [subjectsSnap, chaptersSnap, topicsSnap, questionsSnap] = await Promise.all([
-      firestore.collection("subjects").get(),
-      firestore.collection("chapters").get(),
-      firestore.collection("topics").get(),
-      firestore.collection("questions").get(),
-    ]);
-
-    const subjects = snapshotToArr(subjectsSnap) as any[];
-    const chapters = snapshotToArr(chaptersSnap) as any[];
-    const topics = snapshotToArr(topicsSnap) as any[];
-    const allQuestions = snapshotToArr(questionsSnap) as any[];
+    const pool = await loadStudentPortalPool();
+    const subjects = pool.subjects;
+    const chapters = pool.chapters;
+    const topics = pool.topics;
+    const allQuestions = pool.questions;
 
     const subjectMap = new Map<string, any>();
     subjects.forEach((s) => subjectMap.set(String(s.id), s));

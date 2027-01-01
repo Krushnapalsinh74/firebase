@@ -11,7 +11,7 @@ import {
   loadUserSeenTopicRanges,
   markQuestionsSeenByTopic,
 } from "../lib/questionSeen.js";
-import { fetchQuestionsForHierarchyFilter } from "../lib/hierarchyLinks.js";
+import { fetchQuestionsForHierarchyFilter, getDocsByIdsCached } from "../lib/hierarchyLinks.js";
 
 const router = Router();
 
@@ -72,24 +72,30 @@ function wordJaccard(a: Set<string>, b: Set<string>): number {
   return inter / (a.size + b.size - inter);
 }
 
+async function enrichQuestionsBatch(items: Array<Record<string, any>>) {
+  if (items.length === 0) return items;
+  const [topicMap, chapterMap, subjectMap, boardMap, standardMap] = await Promise.all([
+    getDocsByIdsCached("topics", items.map((q) => q.topicId)),
+    getDocsByIdsCached("chapters", items.map((q) => q.chapterId)),
+    getDocsByIdsCached("subjects", items.map((q) => q.subjectId)),
+    getDocsByIdsCached("boards", items.map((q) => q.boardId)),
+    getDocsByIdsCached("standards", items.map((q) => q.standardId)),
+  ]);
+  return items.map((q) => ({
+    ...q,
+    questionCode: getQuestionCode(q),
+    topicName: q.topicId != null ? (topicMap.get(String(q.topicId))?.name ?? null) : null,
+    chapterName: q.chapterId != null ? (chapterMap.get(String(q.chapterId))?.name ?? null) : null,
+    subjectName: q.subjectId != null ? (subjectMap.get(String(q.subjectId))?.name ?? null) : null,
+    boardName: q.boardId != null ? (boardMap.get(String(q.boardId))?.name ?? null) : null,
+    standardName: q.standardId != null ? (standardMap.get(String(q.standardId))?.name ?? null) : null,
+  }));
+}
+
 async function enrichQuestion(q: Record<string, any>) {
   try {
-    const [topicDoc, chapterDoc, subjectDoc, boardDoc, standardDoc] = await Promise.all([
-      q.topicId   ? firestore.collection("topics").doc(String(q.topicId)).get().catch(() => null)     : Promise.resolve(null),
-      q.chapterId ? firestore.collection("chapters").doc(String(q.chapterId)).get().catch(() => null) : Promise.resolve(null),
-      q.subjectId ? firestore.collection("subjects").doc(String(q.subjectId)).get().catch(() => null) : Promise.resolve(null),
-      q.boardId   ? firestore.collection("boards").doc(String(q.boardId)).get().catch(() => null)     : Promise.resolve(null),
-      q.standardId? firestore.collection("standards").doc(String(q.standardId)).get().catch(() => null): Promise.resolve(null),
-    ]);
-    return {
-      ...q,
-      questionCode: getQuestionCode(q),
-      topicName:    topicDoc?.exists    ? topicDoc.data()?.name    ?? null : null,
-      chapterName:  chapterDoc?.exists  ? chapterDoc.data()?.name  ?? null : null,
-      subjectName:  subjectDoc?.exists  ? subjectDoc.data()?.name  ?? null : null,
-      boardName:    boardDoc?.exists    ? boardDoc.data()?.name    ?? null : null,
-      standardName: standardDoc?.exists ? standardDoc.data()?.name ?? null : null,
-    };
+    const [enriched] = await enrichQuestionsBatch([q]);
+    return enriched ?? q;
   } catch {
     return q;
   }
@@ -114,6 +120,7 @@ router.get("/questions", requireAuth, async (req, res) => {
       dateFrom,
       dateTo,
       lang,
+      langs,
       random,
       hideTotal,
       includeSeen,
@@ -159,69 +166,53 @@ router.get("/questions", requireAuth, async (req, res) => {
     const resolvedChapterIds = new Set<string>(reqChapterIds);
 
     if (reqTopicIds.length > 0 && (reqChapterIds.length > 0 || !isPrivileged)) {
-      const topDocs = await Promise.all(
-        reqTopicIds.map((id) => firestore.collection("topics").doc(String(id)).get().catch(() => null)),
-      );
-      for (const topDoc of topDocs) {
-        if (topDoc?.exists) {
-          const td = topDoc.data() || {};
-          if (td.chapterId != null) {
-            topicChapterOwners.add(String(td.chapterId));
-            if (reqChapterIds.length === 0) resolvedChapterIds.add(String(td.chapterId));
-          }
-          if (td.subjectId != null && reqSubjectIds.length === 0) resolvedSubjectIds.add(String(td.subjectId));
-          if (td.standardId != null && reqStandardIds.length === 0) resolvedStandardIds.add(String(td.standardId));
-          if (td.boardId != null && reqBoardIds.length === 0) resolvedBoardIds.add(String(td.boardId));
+      const topMap = await getDocsByIdsCached("topics", reqTopicIds);
+      for (const td of topMap.values()) {
+        if (!td) continue;
+        if (td.chapterId != null) {
+          topicChapterOwners.add(String(td.chapterId));
+          if (reqChapterIds.length === 0) resolvedChapterIds.add(String(td.chapterId));
         }
+        if (td.subjectId != null && reqSubjectIds.length === 0) resolvedSubjectIds.add(String(td.subjectId));
+        if (td.standardId != null && reqStandardIds.length === 0) resolvedStandardIds.add(String(td.standardId));
+        if (td.boardId != null && reqBoardIds.length === 0) resolvedBoardIds.add(String(td.boardId));
       }
     }
 
     let planCheck: Awaited<ReturnType<typeof verifyPlanBeforeAccess>> | null = null;
     if (!isPrivileged) {
       if (resolvedChapterIds.size > 0) {
-        const chapDocs = await Promise.all(
-          Array.from(resolvedChapterIds).map((id) => firestore.collection("chapters").doc(String(id)).get().catch(() => null)),
-        );
-        for (const chapDoc of chapDocs) {
-          if (chapDoc?.exists) {
-            const cd = chapDoc.data() || {};
-            if (cd.subjectId != null && reqSubjectIds.length === 0) resolvedSubjectIds.add(String(cd.subjectId));
-            if (Array.isArray(cd.linkedSubjectIds) && reqSubjectIds.length === 0) {
-              cd.linkedSubjectIds.forEach((lid: unknown) => resolvedSubjectIds.add(String(lid)));
-            }
-            if (cd.standardId != null && reqStandardIds.length === 0) resolvedStandardIds.add(String(cd.standardId));
-            if (cd.boardId != null && reqBoardIds.length === 0) resolvedBoardIds.add(String(cd.boardId));
+        const chapMap = await getDocsByIdsCached("chapters", Array.from(resolvedChapterIds));
+        for (const cd of chapMap.values()) {
+          if (!cd) continue;
+          if (cd.subjectId != null && reqSubjectIds.length === 0) resolvedSubjectIds.add(String(cd.subjectId));
+          if (Array.isArray(cd.linkedSubjectIds) && reqSubjectIds.length === 0) {
+            cd.linkedSubjectIds.forEach((lid: unknown) => resolvedSubjectIds.add(String(lid)));
           }
+          if (cd.standardId != null && reqStandardIds.length === 0) resolvedStandardIds.add(String(cd.standardId));
+          if (cd.boardId != null && reqBoardIds.length === 0) resolvedBoardIds.add(String(cd.boardId));
         }
       }
       if (resolvedSubjectIds.size > 0) {
-        const subDocs = await Promise.all(
-          Array.from(resolvedSubjectIds).map((id) => firestore.collection("subjects").doc(String(id)).get().catch(() => null)),
-        );
+        const subMap = await getDocsByIdsCached("subjects", Array.from(resolvedSubjectIds));
         const linkedStdIdsToCheck: string[] = [];
-        for (const subDoc of subDocs) {
-          if (subDoc?.exists) {
-            const sd = subDoc.data() || {};
-            if (sd.standardId != null && reqStandardIds.length === 0) resolvedStandardIds.add(String(sd.standardId));
-            if (Array.isArray(sd.linkedStandardIds) && reqStandardIds.length === 0) {
-              sd.linkedStandardIds.forEach((lid: unknown) => {
-                const s = String(lid);
-                resolvedStandardIds.add(s);
-                linkedStdIdsToCheck.push(s);
-              });
-            }
-            if (sd.boardId != null && reqBoardIds.length === 0) resolvedBoardIds.add(String(sd.boardId));
+        for (const sd of subMap.values()) {
+          if (!sd) continue;
+          if (sd.standardId != null && reqStandardIds.length === 0) resolvedStandardIds.add(String(sd.standardId));
+          if (Array.isArray(sd.linkedStandardIds) && reqStandardIds.length === 0) {
+            sd.linkedStandardIds.forEach((lid: unknown) => {
+              const s = String(lid);
+              resolvedStandardIds.add(s);
+              linkedStdIdsToCheck.push(s);
+            });
           }
+          if (sd.boardId != null && reqBoardIds.length === 0) resolvedBoardIds.add(String(sd.boardId));
         }
         if (linkedStdIdsToCheck.length > 0 && reqBoardIds.length === 0) {
-          const linkedStdDocs = await Promise.all(
-            Array.from(new Set(linkedStdIdsToCheck)).map((id) =>
-              firestore.collection("standards").doc(String(id)).get().catch(() => null),
-            ),
-          );
-          for (const stDoc of linkedStdDocs) {
-            if (stDoc?.exists && stDoc.data()?.boardId != null) {
-              resolvedBoardIds.add(String(stDoc.data()!.boardId));
+          const linkedStdMap = await getDocsByIdsCached("standards", linkedStdIdsToCheck);
+          for (const stData of linkedStdMap.values()) {
+            if (stData?.boardId != null) {
+              resolvedBoardIds.add(String(stData.boardId));
             }
           }
         }
@@ -324,37 +315,85 @@ router.get("/questions", requireAuth, async (req, res) => {
     const total = hideTotal === "1" ? Math.min(effectiveLimit, questions.length) : questions.length;
     let page_questions = questions.slice((pageNum - 1) * limitNum, (pageNum - 1) * limitNum + effectiveLimit);
 
-    // Swap translations if requested
+    // Swap/trim translations to reduce payload size without breaking legacy bilingual clients
+    const requestedLangs = langs
+      ? Array.from(new Set(langs.split(",").map((l) => l.trim().toLowerCase()).filter(Boolean)))
+      : null;
+
     if (lang && lang !== "en") {
-      page_questions = page_questions.map(q => {
+      page_questions = page_questions.map((q) => {
+        const copy = { ...q };
         const translations = q.translations as Record<string, any> | undefined;
         const translated = translations?.[lang];
         if (translated) {
-          if (translated.question) q.question = translated.question;
-          if (translated.options) q.options = translated.options;
-          if (translated.correctAnswer) q.correctAnswer = translated.correctAnswer;
-          if (translated.explanation) q.explanation = translated.explanation;
+          if (translated.question) copy.question = translated.question;
+          if (translated.options) copy.options = translated.options;
+          if (translated.correctAnswer) copy.correctAnswer = translated.correctAnswer;
+          if (translated.explanation) copy.explanation = translated.explanation;
         }
-        return q;
+        if (requestedLangs) {
+          const keep = new Set(requestedLangs.filter((c) => c !== "en"));
+          if (keep.size > 0 && translations && typeof translations === "object") {
+            const trimmed: Record<string, any> = {};
+            for (const code of keep) {
+              if (translations[code]) trimmed[code] = translations[code];
+            }
+            copy.translations = Object.keys(trimmed).length > 0 ? trimmed : undefined;
+          } else {
+            delete copy.translations;
+          }
+        } else {
+          delete copy.translations;
+        }
+        return copy;
+      });
+    } else if (requestedLangs) {
+      const keep = new Set(requestedLangs.filter((c) => c !== "en"));
+      page_questions = page_questions.map((q) => {
+        const copy = { ...q };
+        if (keep.size === 0) {
+          delete copy.translations;
+        } else if (q.translations && typeof q.translations === "object") {
+          const trimmed: Record<string, any> = {};
+          for (const code of keep) {
+            if (q.translations[code]) trimmed[code] = q.translations[code];
+          }
+          if (Object.keys(trimmed).length > 0) copy.translations = trimmed;
+          else delete copy.translations;
+        }
+        return copy;
       });
     }
 
-    const enriched = await Promise.all(page_questions.map(enrichQuestion));
+    const enriched = await enrichQuestionsBatch(page_questions);
 
     if (allSeen) {
       res.setHeader("X-All-Seen", "1");
     }
 
-    if (!isPrivileged && planCheck && !planCheck.bypass && enriched.length > 0) {
-      const usage = await consumeQuestionQuota({
-        caller,
-        planRef: planCheck.planRef,
-        servedCount: enriched.length,
-        action: "question_bank",
-        subjectId: Array.from(resolvedSubjectIds).join(",") || subjectId || null,
-        chapterId: effChapterId ?? null,
-        topicId: effTopicId ?? null,
-      });
+    const shouldConsumeQuota = Boolean(!isPrivileged && planCheck && !planCheck.bypass && enriched.length > 0);
+    const shouldMarkSeen = Boolean(!isPrivileged && caller?.userId && enriched.length > 0);
+
+    if (shouldConsumeQuota || shouldMarkSeen) {
+      const [usage] = await Promise.all([
+        shouldConsumeQuota
+          ? consumeQuestionQuota({
+              caller,
+              planRef: planCheck!.planRef,
+              servedCount: enriched.length,
+              action: "question_bank",
+              subjectId: Array.from(resolvedSubjectIds).join(",") || subjectId || null,
+              chapterId: effChapterId ?? null,
+              topicId: effTopicId ?? null,
+            })
+          : Promise.resolve(null),
+        shouldMarkSeen
+          ? markQuestionsSeenByTopic({
+              userId: caller.userId,
+              questions: enriched,
+            })
+          : Promise.resolve(null),
+      ]);
       if (usage) {
         res.setHeader("X-Quota-Used", String(usage.usedQuestionsCount ?? usage.questionsUsed));
         res.setHeader(
@@ -362,13 +401,6 @@ router.get("/questions", requireAuth, async (req, res) => {
           usage.questionsRemaining === null ? "unlimited" : String(usage.questionsRemaining),
         );
       }
-    }
-
-    if (!isPrivileged && caller?.userId && enriched.length > 0) {
-      await markQuestionsSeenByTopic({
-        userId: caller.userId,
-        questions: enriched,
-      });
     }
 
     res.json({ data: enriched, total, page: pageNum, limit: effectiveLimit, allSeen });
