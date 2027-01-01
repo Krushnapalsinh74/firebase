@@ -6,6 +6,7 @@ import { callAIWithTokens, parseJSON, repairJsonWithLatex } from "../lib/pipelin
 const router = Router();
 
 export const LANG_NAMES: Record<string, string> = {
+  en: "English",
   hi: "Hindi", gu: "Gujarati", mr: "Marathi", ta: "Tamil",
   te: "Telugu", bn: "Bengali", fr: "French", de: "German",
   es: "Spanish", ar: "Arabic", zh: "Chinese (Simplified)",
@@ -126,7 +127,7 @@ export async function protectMathAndTranslate(
 
   const protectMath = (s: string) => {
     if (!s) return s;
-    return s.replace(/\$\$([\s\S]*?)\$\$|\\\[([\s\S]*?)\\\]|\$([^$\r\n]+?)\$|\\\(([\s\S]*?)\\\)/g, (match) => {
+    return s.replace(/<diagram\b[\s\S]*?<\/diagram>|\$\$([\s\S]*?)\$\$|\\\[([\s\S]*?)\\\]|\$([^$\r\n]+?)\$|\\\(([\s\S]*?)\\\)/gi, (match) => {
       mathBlocks.push(match);
       return `{{EQ${mathBlocks.length - 1}}}`;
     });
@@ -266,11 +267,11 @@ router.post("/ai/batch-translate-questions", requireAuth, async (req: Request, r
     const chunkPromises: Promise<void>[] = [];
 
     const systemPrompt = `You are an elite educational translator specializing in STEM and competitive exams (JEE/NEET/CBSE/NCERT/State Boards).
-Your task is to translate questions from English into ${langName}.
+Your task is to translate questions accurately from their source language/script (whether English, Gujarati, Hindi, or another script) into ${langName}.
 
 CRITICAL INSTRUCTIONS:
-1. Preserve all mathematical formulas, LaTeX notation ($...$, $$...$$, \\(...\\), \\[...\\]), numbers, option labels (A, B, C, D), variables, chemical equations, and code EXACTLY as they are.
-2. Translate natural language text accurately and academically for school/college students in ${langName}.
+1. Preserve all mathematical formulas, LaTeX notation ($...$, $$...$$, \\(...\\), \\[...\\]), inline <diagram>...</diagram> SVG/image blocks, Markdown table pipes, numbers, option labels (A, B, C, D), variables, chemical equations, and code EXACTLY as they are.
+2. Translate natural language text (including question stems, options, table headers/labels, and explanations) accurately and academically for school/college students in ${langName}.
 3. Maintain the exact same JSON structure and number of questions.
 4. Output 100% valid JSON array.`;
 
