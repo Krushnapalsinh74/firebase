@@ -316,52 +316,62 @@ router.get("/questions", requireAuth, async (req, res) => {
     const total = hideTotal === "1" ? Math.min(effectiveLimit, questions.length) : questions.length;
     let page_questions = questions.slice((pageNum - 1) * limitNum, (pageNum - 1) * limitNum + effectiveLimit);
 
-    // Swap/trim translations to reduce payload size without breaking legacy bilingual clients
+    // Swap/trim translations cleanly while preserving requested non-base languages (including "en" for non-English originals)
     const requestedLangs = langs
       ? Array.from(new Set(langs.split(",").map((l) => l.trim().toLowerCase()).filter(Boolean)))
       : null;
 
-    if (lang && lang !== "en") {
+    if (requestedLangs && requestedLangs.length > 0) {
+      const keep = new Set(requestedLangs);
       page_questions = page_questions.map((q) => {
         const copy = { ...q };
         const translations = q.translations as Record<string, any> | undefined;
-        const translated = translations?.[lang];
-        if (translated) {
+        const origCode = detectQuestionLangCode(String(q.question || ""), q.detectedLanguage);
+
+        // If client requested a single primary lang (e.g. lang=gu or lang=en) and a translation exists for it, swap it in
+        const singleLang = lang || (requestedLangs.length === 1 ? requestedLangs[0] : "");
+        const shouldSwap = Boolean(singleLang && singleLang !== origCode && translations?.[singleLang]);
+        if (shouldSwap) {
+          const translated = translations![singleLang]!;
           if (translated.question) copy.question = translated.question;
           if (translated.options) copy.options = translated.options;
           if (translated.correctAnswer) copy.correctAnswer = translated.correctAnswer;
           if (translated.explanation) copy.explanation = translated.explanation;
         }
-        if (requestedLangs) {
-          const keep = new Set(requestedLangs.filter((c) => c !== "en"));
-          if (keep.size > 0 && translations && typeof translations === "object") {
-            const trimmed: Record<string, any> = {};
-            for (const code of keep) {
-              if (translations[code]) trimmed[code] = translations[code];
-            }
-            copy.translations = Object.keys(trimmed).length > 0 ? trimmed : undefined;
-          } else {
-            delete copy.translations;
+
+        const trimmed: Record<string, any> = {};
+        if (translations && typeof translations === "object") {
+          for (const code of keep) {
+            if (translations[code]) trimmed[code] = translations[code];
           }
-        } else {
-          delete copy.translations;
         }
+        // If we swapped singleLang in and keep also wants origCode, keep original text accessible under translations[origCode]
+        if (shouldSwap && keep.has(origCode) && !trimmed[origCode]) {
+          trimmed[origCode] = {
+            question: q.question,
+            options: q.options,
+            correctAnswer: q.correctAnswer,
+            explanation: q.explanation,
+          };
+        }
+
+        if (Object.keys(trimmed).length > 0) copy.translations = trimmed;
+        else delete copy.translations;
         return copy;
       });
-    } else if (requestedLangs) {
-      const keep = new Set(requestedLangs.filter((c) => c !== "en"));
+    } else if (lang) {
       page_questions = page_questions.map((q) => {
         const copy = { ...q };
-        if (keep.size === 0) {
-          delete copy.translations;
-        } else if (q.translations && typeof q.translations === "object") {
-          const trimmed: Record<string, any> = {};
-          for (const code of keep) {
-            if (q.translations[code]) trimmed[code] = q.translations[code];
-          }
-          if (Object.keys(trimmed).length > 0) copy.translations = trimmed;
-          else delete copy.translations;
+        const translations = q.translations as Record<string, any> | undefined;
+        const origCode = detectQuestionLangCode(String(q.question || ""), q.detectedLanguage);
+        if (lang !== origCode && translations?.[lang]) {
+          const translated = translations[lang];
+          if (translated.question) copy.question = translated.question;
+          if (translated.options) copy.options = translated.options;
+          if (translated.correctAnswer) copy.correctAnswer = translated.correctAnswer;
+          if (translated.explanation) copy.explanation = translated.explanation;
         }
+        delete copy.translations;
         return copy;
       });
     }
