@@ -1009,8 +1009,9 @@ export default function PdfExtractorPage() {
     }
   };
 
-  const fetchServerJobResults = async (jobId: string, signal?: AbortSignal) => {
-    const res = await fetch(`/api/ai/pdf-jobs/${encodeURIComponent(jobId)}?includeResults=1`, {
+  const fetchServerJobResults = async (jobId: string, signal?: AbortSignal, opts?: { skipText?: boolean }) => {
+    const qs = opts?.skipText ? 'includeResults=1&skipText=1' : 'includeResults=1';
+    const res = await fetch(`/api/ai/pdf-jobs/${encodeURIComponent(jobId)}?${qs}`, {
       signal,
       headers: { Authorization: `Bearer ${token}` },
     });
@@ -1103,17 +1104,21 @@ export default function PdfExtractorPage() {
         syncUiFlags(job);
 
         const ocrProgressed = Number(job.completedOcrBatches) > prevOcrBatches || (job.status === 'ocr_ready' && prevPhase !== 'done_ocr');
-        const aiProgressed =
-          Number(job.questionsCount) > prevQuestionsCount ||
+        const completedSegs = Number(job.completedSegments) || 0;
+        const shouldSyncMidAi =
+          job.status === 'completed' ||
+          job.status === 'ocr_ready' ||
           job.phase !== prevPhase ||
-          job.status === 'completed';
+          (Number(job.questionsCount) > prevQuestionsCount && (completedSegs <= 3 || completedSegs % 5 === 0));
 
-        if (ocrProgressed || aiProgressed) {
+        if (ocrProgressed || shouldSyncMidAi) {
           prevOcrBatches = Number(job.completedOcrBatches) || 0;
           prevQuestionsCount = Number(job.questionsCount) || 0;
           prevPhase = job.status === 'ocr_ready' ? 'done_ocr' : String(job.phase || '');
 
-          const full = await fetchServerJobResults(jobId, signal).catch(() => null);
+          const full = await fetchServerJobResults(jobId, signal, {
+            skipText: job.status === 'ai_processing',
+          }).catch(() => null);
           if (full) {
             applyServerJobSnapshot(full, {
               switchTab: job.status === 'completed',
@@ -1407,7 +1412,7 @@ export default function PdfExtractorPage() {
       throw new Error('Please select Board and Standard before saving this job.');
     }
 
-    const SAVE_BATCH_SIZE = 35;
+    const SAVE_BATCH_SIZE = 100;
     const questionBatches: any[][] = [];
     if (qs.length === 0) {
       questionBatches.push([]);
@@ -2885,7 +2890,7 @@ export default function PdfExtractorPage() {
     setIsSaving(true);
 
     try {
-      const SAVE_BATCH_SIZE = 35;
+      const SAVE_BATCH_SIZE = 100;
       const questionBatches: ExtractedQuestion[][] = [];
       if (selectedQuestions.length === 0) {
         questionBatches.push([]);

@@ -699,7 +699,7 @@ This segment contains ${chunkImageNames.length} figure/diagram image(s): [${chun
     ? `\n\nDIRECT PDF VISUAL DIAGRAM & TABLE RULES (NO SEPARATE OCR):
 - Read all text, numbers, formulas, figures, graphs, and tables directly from the attached PDF pages (${directPdfPages.pageStart}–${directPdfPages.pageEnd}).
 - 2-COLUMN COMPLETE SWEEP: Many textbook pages have TWO columns. Scan the ENTIRE Left Column from top to bottom FIRST, then the ENTIRE Right Column from top to bottom, AND any header/footer boxes, Case-Based sub-questions (1, 2, 3 / (i), (ii), (iii)), Assertion-Reason blocks, or Numerical sections. Extract EVERY SINGLE question from top to bottom without skipping!
-- Keep "explanation" very brief (1 sentence or "") during this pass so JSON completes fast without truncation — Auto-Solve fills detailed solutions right after!
+- Keep "explanation" empty ("") during this initial scan so ALL questions on dense pages fit inside JSON without output truncation (the Auto-Solve step fills full solutions right after).
 - NEVER embed or repeat the (a)/(b)/(c)/(d) or (ક)/(ખ)/(ગ)/(ઘ) choices inside "question" — put ONLY the question stem (and Match tables if any) in "question", and put the 4 choices exclusively in "options" with normalized ids "A", "B", "C", "D" (and set "correctAnswer" to "A"|"B"|"C"|"D").
 - If "imageRef" figures are NOT listed above and a question depends on a visual diagram/graph/circuit/geometry figure, recreate it cleanly as an inline print-friendly SVG inside "question" wrapped as <diagram type="svg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 260">...</svg></diagram> using dark ink (#111827 / #1e293b) on a transparent/white background, OR a clean fenced monospace block for a simple 1D number line.
 - For Match-the-Following or data tables, format them cleanly inside "question" using Markdown tables (| ... | ... |).`
@@ -877,7 +877,7 @@ export async function runSingleSegmentWithBisect(opts: {
       errMsg.includes("parseJSON") ||
       errMsg.includes("SyntaxError");
 
-    if (isOutputOrParseIssue && segmentText.length > 2200 && splitDepth < 2) {
+    if (isOutputOrParseIssue && segmentText.length > 1100 && splitDepth < 3) {
       const mid = Math.floor(segmentText.length / 2);
       let splitAt = segmentText.indexOf("\n\n", mid);
       if (splitAt === -1 || splitAt > segmentText.length * 0.8) {
@@ -1973,7 +1973,7 @@ Return a JSON object:
         errMsg.includes("SyntaxError");
 
       // Automatically bisect dense segments if output hit token limit or broke JSON mid-stream
-      if (isOutputOrParseIssue && segmentText.length > 2200 && splitDepth < 2) {
+      if (isOutputOrParseIssue && segmentText.length > 1100 && splitDepth < 3) {
         const mid = Math.floor(segmentText.length / 2);
         let splitAt = segmentText.indexOf("\n\n", mid);
         if (splitAt === -1 || splitAt > segmentText.length * 0.8) {

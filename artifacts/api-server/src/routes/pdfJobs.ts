@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { Router } from "express";
 import { firestore, snapshotToArr } from "@workspace/db";
 import { requireAuth, simpleDecrypt } from "../lib/auth.js";
@@ -381,6 +382,10 @@ function normalizeStem(t: string): string {
     .replace(/\s+/g, " ")
     .replace(/[^\p{L}\p{N}]/gu, "")
     .slice(0, 1200);
+}
+
+function hashStemKey(stemKey: string): string {
+  return crypto.createHash("sha1").update(stemKey).digest("hex").slice(0, 20);
 }
 
 function extractFormulaSig(txt: string, qNum?: string): string {
@@ -1275,10 +1280,10 @@ async function executeJobStep(jobId: string): Promise<{ job: ServerPdfJobDoc | n
           aiConfig.mode === "curriculum"
             ? setup.isLocalSmallContext
               ? 12000
-              : 18000
+              : 20000
             : setup.isLocalSmallContext
             ? 1800
-            : 2600;
+            : 5200;
         const chunks = splitTextIntoChunks(rawSourceText, targetChunkChars);
 
         // Write new segments
@@ -1335,7 +1340,15 @@ async function executeJobStep(jobId: string): Promise<{ job: ServerPdfJobDoc | n
           });
 
           const isDirectPdf = workingJob.ocrEngine === "direct_pdf";
-          const stepConcurrency = isDirectPdf || isCloudFunctionEnv() || setup.isLocalSmallContext ? 1 : 2;
+          const stepConcurrency = setup.isLocalSmallContext
+            ? 1
+            : isDirectPdf
+            ? setup.pType === "gemini"
+              ? 2
+              : 1
+            : isCloudFunctionEnv()
+            ? 3
+            : 3;
           const startIdx = workingJob.nextSegmentIndex;
           const endIdx = Math.min(workingJob.totalSegments, startIdx + stepConcurrency);
 
@@ -1548,17 +1561,17 @@ async function executeJobStep(jobId: string): Promise<{ job: ServerPdfJobDoc | n
               let totalPromptToks = aiResult.promptTokens || 0;
               let totalCompToks = aiResult.completionTokens || 0;
 
-              // For non-Gemini Vision (e.g., Groq), run a targeted recovery pass if truncated, numbered gaps exist, or dense page sweep needs completion
-              if (setup.pType !== "gemini" && pageImgB64ForRecovery) {
+              // Run targeted recovery pass for ALL providers (including Gemini!) if truncated, JSON-repaired, or numbered gaps exist
+              for (let recPass = 0; recPass < 2; recPass++) {
                 const extractedNums = questionsOut
                   .map((q: any) => parseInt(String(q?.questionNumber || "").replace(/[^\d]/g, ""), 10))
-                  .filter((n: number) => Number.isFinite(n) && n > 0 && n < 500)
+                  .filter((n: number) => Number.isFinite(n) && n > 0 && n < 10000)
                   .sort((a: number, b: number) => a - b);
                 const missingSeqNums: number[] = [];
                 if (extractedNums.length >= 2) {
                   const minN = extractedNums[0]!;
                   const maxN = extractedNums[extractedNums.length - 1]!;
-                  if (maxN - minN <= 40) {
+                  if (maxN - minN <= 50) {
                     const numSet = new Set(extractedNums);
                     for (let n = minN; n <= maxN; n++) {
                       if (!numSet.has(n)) missingSeqNums.push(n);
@@ -1566,32 +1579,37 @@ async function executeJobStep(jobId: string): Promise<{ job: ServerPdfJobDoc | n
                   }
                 }
                 const elapsedSinceStart = Date.now() - batchStartedAt;
-                const remainingBudget = 48_000 - elapsedSinceStart;
-                const needsRecovery =
+                const remainingBudget = (setup.pType === "gemini" ? 95_000 : 48_000) - elapsedSinceStart;
+                const isTruncated =
                   aiResult.finishReason === "length" ||
-                  hadJsonRepair ||
+                  aiResult.finishReason === "max_tokens" ||
+                  hadJsonRepair;
+                const needsRecovery =
+                  isTruncated ||
                   missingSeqNums.length > 0 ||
-                  (setup.pType === "groq" && questionsOut.length > 0);
+                  (recPass === 0 && setup.pType === "groq" && questionsOut.length > 0);
 
-                if (needsRecovery && remainingBudget >= 10_000) {
-                  const alreadyList = questionsOut
-                    .map((q: any, i: number) => {
-                      const qn = q?.questionNumber ? `Q${q.questionNumber}` : `#${i + 1}`;
-                      const st = String(q?.question || "").replace(/\s+/g, " ").slice(0, 55);
-                      return `${qn}: ${st}`;
-                    })
-                    .join("\n");
-                  const gapHint =
-                    missingSeqNums.length > 0
-                      ? `\nSPECIFICALLY MISSING QUESTION NUMBERS DETECTED: [${missingSeqNums.join(", ")}] — make sure to find those if present on the page!`
-                      : "";
-                  const recoveryUserPrompt = `RE-CHECK THIS PAGE IMAGE CAREFULLY (Pages ${pStart}–${pEnd}).
-You already extracted ${questionsOut.length} question(s) from this page:
+                if (!needsRecovery || remainingBudget < 10_000) break;
+                if (setup.pType !== "gemini" && !pageImgB64ForRecovery) break;
+
+                const alreadyList = questionsOut
+                  .map((q: any, i: number) => {
+                    const qn = q?.questionNumber ? `Q${q.questionNumber}` : `#${i + 1}`;
+                    const st = String(q?.question || "").replace(/\s+/g, " ").slice(0, 55);
+                    return `${qn}: ${st}`;
+                  })
+                  .join("\n");
+                const gapHint =
+                  missingSeqNums.length > 0
+                    ? `\nSPECIFICALLY MISSING QUESTION NUMBERS DETECTED: [${missingSeqNums.join(", ")}] — make sure to find those if present on the page!`
+                    : "";
+                const recoveryUserPrompt = `RE-CHECK THIS PAGE CAREFULLY (Pages ${pStart}–${pEnd}).
+You already extracted ${questionsOut.length} question(s) from these pages:
 ${alreadyList}${gapHint}
 
-Scan EVERY column (Left Column top-to-bottom, Right Column top-to-bottom, top/bottom boxes, Case-Based sub-questions, Assertion-Reason, Match-the-Following, and last truncated items at the bottom of the page).
-Extract ONLY the remaining / skipped / cut-off questions on this page that are NOT already in the list above!
-Keep "explanation" to 1 brief sentence. Do NOT repeat already-extracted questions.
+Scan EVERY column (Left Column top-to-bottom, Right Column top-to-bottom, top/bottom boxes, Case-Based sub-questions, Assertion-Reason, Match-the-Following, and last items at the bottom of the page).
+Extract ONLY the remaining / skipped / cut-off questions on these pages that are NOT already in the list above!
+Keep "explanation" empty ("") so all remaining questions fit cleanly. Do NOT repeat already-extracted questions.
 If truly zero questions were missed, return {"chapters": [], "topics": [], "questions": []}.
 
 Return JSON matching the same schema:
@@ -1600,36 +1618,51 @@ Return JSON matching the same schema:
   "topics": [],
   "questions": [ ...only missed questions... ]
 }`;
+                try {
+                  const recRes =
+                    setup.pType === "gemini"
+                      ? await callGeminiPdfWithTokens({
+                          token: setup.token,
+                          model: setup.selectedModel,
+                          base64Pdf: seg.base64Pdf,
+                          systemPrompt,
+                          userPrompt: recoveryUserPrompt,
+                          temperature: 0.1,
+                          maxTokens: 24576,
+                          jsonMode: true,
+                          timeoutMs: Math.min(60_000, remainingBudget),
+                        })
+                      : await callVisionPageWithTokens({
+                          token: setup.token,
+                          model: setup.selectedModel,
+                          providerType: setup.pType,
+                          base64Image: pageImgB64ForRecovery,
+                          systemPrompt,
+                          userPrompt: recoveryUserPrompt,
+                          temperature: 0.1,
+                          maxTokens: 16384,
+                          jsonMode: true,
+                          customBaseUrl: setup.provider?.baseUrl,
+                          timeoutMs: Math.min(26_000, remainingBudget),
+                        });
+                  totalPromptToks += recRes.promptTokens || 0;
+                  totalCompToks += recRes.completionTokens || 0;
+                  hadJsonRepair = recRes.finishReason === "length" || recRes.finishReason === "max_tokens";
+                  let recParsed: any = null;
                   try {
-                    const recRes = await callVisionPageWithTokens({
-                      token: setup.token,
-                      model: setup.selectedModel,
-                      providerType: setup.pType,
-                      base64Image: pageImgB64ForRecovery,
-                      systemPrompt,
-                      userPrompt: recoveryUserPrompt,
-                      temperature: 0.1,
-                      maxTokens: 16384,
-                      jsonMode: true,
-                      customBaseUrl: setup.provider?.baseUrl,
-                      timeoutMs: Math.min(26_000, remainingBudget),
-                    });
-                    totalPromptToks += recRes.promptTokens || 0;
-                    totalCompToks += recRes.completionTokens || 0;
-                    let recParsed: any = null;
-                    try {
-                      recParsed = parseJSON<any>(recRes.content);
-                    } catch {
-                      recParsed = JSON.parse(repairJsonWithLatex(recRes.content));
-                    }
-                    if (Array.isArray(recParsed?.questions) && recParsed.questions.length > 0) {
-                      questionsOut.push(...recParsed.questions);
-                    }
-                    if (Array.isArray(recParsed?.chapters)) chaptersOut.push(...recParsed.chapters);
-                    if (Array.isArray(recParsed?.topics)) topicsOut.push(...recParsed.topics);
+                    recParsed = parseJSON<any>(recRes.content);
                   } catch {
-                    // Best-effort recovery; keep Pass 1 results intact
+                    hadJsonRepair = true;
+                    recParsed = JSON.parse(repairJsonWithLatex(recRes.content));
                   }
+                  const addedRec = Array.isArray(recParsed?.questions) ? recParsed.questions : [];
+                  if (Array.isArray(recParsed?.chapters)) chaptersOut.push(...recParsed.chapters);
+                  if (Array.isArray(recParsed?.topics)) topicsOut.push(...recParsed.topics);
+                  if (addedRec.length === 0) break;
+                  questionsOut.push(...addedRec);
+                  aiResult = recRes;
+                } catch {
+                  break;
                 }
               }
 
@@ -1881,13 +1914,14 @@ Return JSON matching the same schema:
                 : "";
               const qNumKey = q.questionNumber ? String(q.questionNumber).trim().toLowerCase() : "";
               const stemNorm = normalizeStem(q.question);
-              const stemKey = `${inLang}::${stemNorm}::${optHead}::${qNumKey}`;
+              const rawStemKey = `${inLang}::${stemNorm}::${optHead}::${qNumKey}`;
+              const stemHash = hashStemKey(rawStemKey);
               if (stemNorm.length > 16) {
-                if (seenStemKeys.has(stemKey)) {
+                if (seenStemKeys.has(stemHash) || seenStemKeys.has(rawStemKey)) {
                   dedupCountInSeg++;
                   continue;
                 }
-                seenStemKeys.add(stemKey);
+                seenStemKeys.add(stemHash);
               }
 
               const qSumText = String(q.canonicalEnglishSummary || (inLang === "en" ? q.question : "")).trim();
@@ -1899,6 +1933,7 @@ Return JSON matching the same schema:
                   const eqLang = normalizeLangCode(eq.detectedLanguage, eq.question);
                   if (eqLang === inLang) return false;
                   if (q.subjectName && eq.subjectName && q.subjectName !== eq.subjectName) return false;
+                  if (q.chapterName && eq.chapterName && q.chapterName !== eq.chapterName) return false;
                   const eqSum = eq.canonicalEnglishSummary || (eqLang === "en" ? eq.question : "");
                   const eqTokens = buildFingerTokens(eqSum);
                   if (q.questionNumber && eq.questionNumber && String(q.questionNumber) === String(eq.questionNumber)) {
@@ -2021,7 +2056,7 @@ Return JSON matching the same schema:
             }
           }
 
-          const sanitizedCachedSummaries = cachedSummaries.slice(-400).map((item) => {
+          const sanitizedCachedSummaries = cachedSummaries.slice(-80).map((item) => {
             const cleaned: Record<string, any> = {
               cachedId: item.cachedId || "",
               sub: item.sub || "Mix",
@@ -2036,10 +2071,15 @@ Return JSON matching the same schema:
             return cleaned;
           });
 
+          // Store compact 20-char SHA-1 hashes so even 20,000+ questions stay far under Firestore's 1MB document limit
+          const compactStemHashes = Array.from(seenStemKeys)
+            .map((k) => (k.length === 20 && /^[0-9a-f]+$/.test(k) ? k : hashStemKey(k)))
+            .slice(-20000);
+
           await jobRef.collection("dedupState").doc("main").set({
-            seenStemKeys: Array.from(seenStemKeys).slice(-6000),
-            seenChapterKeys: Array.from(seenChapterKeys),
-            seenTopicKeys: Array.from(seenTopicKeys),
+            seenStemKeys: compactStemHashes,
+            seenChapterKeys: Array.from(seenChapterKeys).slice(-1000),
+            seenTopicKeys: Array.from(seenTopicKeys).slice(-2000),
             cachedSummaries: sanitizedCachedSummaries,
             outline,
             solveTargetIndices: solveTargets,
@@ -2433,8 +2473,9 @@ router.get("/ai/pdf-jobs/:jobId", requireAuth, async (req, res) => {
       return res.json({ job });
     }
 
+    const skipText = req.query.skipText === "1";
     const [extractedText, questions] = await Promise.all([
-      assembleOcrMarkdown(job.id),
+      skipText ? Promise.resolve("") : assembleOcrMarkdown(job.id),
       loadAllQuestionsFromChunks(job.id),
     ]);
 
