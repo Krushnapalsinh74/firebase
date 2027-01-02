@@ -14,7 +14,16 @@ export function verifyToken(token: string): { userId: number; email: string; rol
 }
 
 export function signDangerToken(payload: { userId: number; email: string; role: string }): string {
-  return jwt.sign({ ...payload, scope: "danger_zone" }, JWT_SECRET, { expiresIn: "15m" });
+  return jwt.sign(
+    {
+      userId: payload.userId,
+      email: payload.email,
+      role: payload.role,
+      scope: "danger_zone",
+    },
+    JWT_SECRET,
+    { expiresIn: "15m" }
+  );
 }
 
 export function verifyDangerToken(token: string, expectedUserId: number): boolean {
