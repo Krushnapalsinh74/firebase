@@ -1228,7 +1228,7 @@ async function executeJobStep(jobId: string): Promise<{ job: ServerPdfJobDoc | n
           if (!supportedDirect.includes(setup.pType)) {
             throw new Error(`Direct PDF / Page Image → AI does not support provider type "${setup.pType}". Choose Gemini, Groq Vision, OpenAI, or Anthropic.`);
           }
-          const pdfBatchSnap = await jobRef.collection("pdfBatches").get();
+          const pdfBatchSnap = await jobRef.collection("pdfBatches").select("batchIdx").get();
           const batchIndices = new Set<number>();
           pdfBatchSnap.docs.forEach((d) => {
             const bi = Number(d.data()?.batchIdx);
@@ -1354,7 +1354,11 @@ async function executeJobStep(jobId: string): Promise<{ job: ServerPdfJobDoc | n
 
           const [segDocsSnap, dedupSnap, existingQuestions] = await Promise.all([
             isDirectPdf
-              ? jobRef.collection("pdfBatches").where("batchIdx", "==", startIdx).get()
+              ? jobRef
+                  .collection("pdfBatches")
+                  .where("batchIdx", ">=", startIdx)
+                  .where("batchIdx", "<", endIdx)
+                  .get()
               : jobRef
                   .collection("segments")
                   .where("index", ">=", startIdx)
@@ -1366,13 +1370,22 @@ async function executeJobStep(jobId: string): Promise<{ job: ServerPdfJobDoc | n
 
           let segItems: Array<{ index: number; text: string; base64Pdf?: string; pageStart?: number; pageEnd?: number }> = [];
           if (isDirectPdf) {
-            const parts = segDocsSnap.docs
-              .map((d: any) => d.data() as any)
-              .sort((a: any, b: any) => (a.partIdx ?? 0) - (b.partIdx ?? 0));
-            const base64Pdf = parts.map((p: any) => String(p.base64Data || "")).join("");
-            const pStart = parts[0]?.pageStart ?? (startIdx * 2 + 1);
-            const pEnd = parts[0]?.pageEnd ?? Math.min(workingJob.pageCount || pStart + 1, (startIdx + 1) * 2);
-            segItems = [{ index: startIdx, text: "", base64Pdf, pageStart: pStart, pageEnd: pEnd }];
+            const byBatch = new Map<number, any[]>();
+            for (const d of segDocsSnap.docs) {
+              const data = d.data() as any;
+              const bi = Number(data?.batchIdx);
+              if (!Number.isNaN(bi)) {
+                if (!byBatch.has(bi)) byBatch.set(bi, []);
+                byBatch.get(bi)!.push(data);
+              }
+            }
+            for (let bIdx = startIdx; bIdx < endIdx; bIdx++) {
+              const parts = (byBatch.get(bIdx) || []).sort((a: any, b: any) => (a.partIdx ?? 0) - (b.partIdx ?? 0));
+              const base64Pdf = parts.map((p: any) => String(p.base64Data || "")).join("");
+              const pStart = parts[0]?.pageStart ?? (bIdx + 1);
+              const pEnd = parts[0]?.pageEnd ?? Math.min(workingJob.pageCount || pStart, pStart);
+              segItems.push({ index: bIdx, text: "", base64Pdf, pageStart: pStart, pageEnd: pEnd });
+            }
           } else {
             segItems = segDocsSnap.docs
               .map((d: any) => d.data() as { index: number; text: string })
