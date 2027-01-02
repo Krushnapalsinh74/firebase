@@ -703,7 +703,9 @@ This segment contains ${chunkImageNames.length} figure/diagram image(s): [${chun
 - NEVER embed or repeat the (a)/(b)/(c)/(d) or (ક)/(ખ)/(ગ)/(ઘ) choices inside "question" — put ONLY the question stem (and Match tables if any) in "question", and put the 4 choices exclusively in "options" with normalized ids "A", "B", "C", "D" (and set "correctAnswer" to "A"|"B"|"C"|"D").
 - If "imageRef" figures are NOT listed above and a question depends on a visual diagram/graph/circuit/geometry figure, recreate it cleanly as an inline print-friendly SVG inside "question" wrapped as <diagram type="svg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 260">...</svg></diagram> using dark ink (#111827 / #1e293b) on a transparent/white background, OR a clean fenced monospace block for a simple 1D number line.
 - For Match-the-Following or data tables, format them cleanly inside "question" using Markdown tables (| ... | ... |).`
-    : "";
+    : `\n\nDIAGRAM & GRAPH PLACEHOLDER RULES:
+- If the OCR text contains [Diagram: ...] notes (e.g. graphs, plots, circuits, number lines, geometry figures) and no cropped image filename in "imageRef" matches it, draw a clean, accurate print-friendly SVG inside "question" (or inside the corresponding option "text" when an option has [Diagram: ...]) wrapped as <diagram type="svg"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 260">...</svg></diagram> using dark ink (#111827 / #1e293b) on a transparent background so students can still see the graph/diagram clearly.
+- NEVER embed or repeat the (a)/(b)/(c)/(d) or (ક)/(ખ)/(ગ)/(ઘ) choices inside "question" — put choices exclusively in "options" with ids "A", "B", "C", "D".`;
 
   const systemPrompt = `You are an elite educational AI parser and curriculum specialist.
 Your job is to thoroughly analyze content extracted from educational documents and extract ALL structured Chapters, Topics, and Questions without omitting or repeating any question.

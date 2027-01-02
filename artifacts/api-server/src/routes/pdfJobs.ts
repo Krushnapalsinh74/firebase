@@ -281,7 +281,7 @@ CRITICAL OCR RULES:
 4. DIAGRAMS: Where a figure/diagram appears visually inside a question, insert a brief bracket note like [Diagram in question N].
 5. Return ONLY the clean Markdown transcription, with no extra commentary.`;
 
-  const callGeminiOcr = async (modelName: string) => {
+  const callGeminiOcr = async (modelName: string, temperature = 0.1) => {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(cleanToken)}`;
     return fetch(endpoint, {
       method: "POST",
@@ -297,8 +297,14 @@ CRITICAL OCR RULES:
             ],
           },
         ],
+        safetySettings: [
+          { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+          { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+          { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+          { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
+        ],
         generationConfig: {
-          temperature: 0.1,
+          temperature,
           maxOutputTokens: 24576,
         },
       }),
@@ -309,10 +315,12 @@ CRITICAL OCR RULES:
   const triedModels = new Set<string>([activeModel]);
   let res: Response | null = null;
   let lastFetchErr: any = null;
+  let parsedMarkdown = "";
+  let lastFinishReason = "";
 
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      res = await callGeminiOcr(activeModel);
+      res = await callGeminiOcr(activeModel, attempt === 0 ? 0.1 : 0.25);
       lastFetchErr = null;
     } catch (fetchErr: any) {
       lastFetchErr = fetchErr;
@@ -324,7 +332,27 @@ CRITICAL OCR RULES:
       continue;
     }
 
-    if (res.ok) break;
+    if (res.ok) {
+      const data = (await res.json()) as any;
+      const candidate = data?.candidates?.[0];
+      lastFinishReason = String(candidate?.finishReason || "");
+      const parts: any[] = candidate?.content?.parts || [];
+      const md = parts
+        .filter((p) => !p?.thought && typeof p?.text === "string")
+        .map((p) => p.text)
+        .join("")
+        .trim();
+      if (md) {
+        parsedMarkdown = md;
+        break;
+      }
+      // If Gemini returned empty text (e.g., RECITATION, SAFETY, or thought-only), retry with next model
+      const nextModel = orderedCandidates.find((m) => !triedModels.has(m));
+      if (!nextModel) break;
+      activeModel = nextModel;
+      triedModels.add(activeModel);
+      continue;
+    }
 
     if (res.status === 404) {
       const errTxt = await res.clone().text().catch(() => "");
@@ -356,18 +384,14 @@ CRITICAL OCR RULES:
     throw new Error(`Gemini Vision OCR HTTP ${res.status} (${activeModel}): ${errTxt.slice(0, 220)}`);
   }
 
-  const data = (await res.json()) as any;
-  const parts: any[] = data.candidates?.[0]?.content?.parts || [];
-  const markdown = parts
-    .filter((p) => !p?.thought && typeof p?.text === "string")
-    .map((p) => p.text)
-    .join("")
-    .trim();
-
-  if (!markdown) {
-    throw new Error("Gemini Vision OCR returned empty text for this PDF batch.");
+  if (!parsedMarkdown) {
+    // Allow truly blank/title separator pages to continue instead of aborting the whole 88-batch job
+    if (lastFinishReason === "STOP") {
+      return { markdown: `<!-- Page ${pageStart}-${pageEnd}: Blank or cover page -->`, modelUsed: activeModel };
+    }
+    throw new Error(`Gemini Vision OCR returned empty text for this PDF batch (${lastFinishReason || "empty"}).`);
   }
-  return { markdown, modelUsed: activeModel };
+  return { markdown: parsedMarkdown, modelUsed: activeModel };
 }
 
 function elapsedLabel(job: ServerPdfJobDoc): string {
@@ -574,7 +598,7 @@ async function extractPix2TextDiagramsBestEffort(
   try {
     const pdfBuf = Buffer.from(base64Pdf, "base64");
     const pixId = await startPix2TextBatchUpload(cleanBase, batchFileName, pdfBuf);
-    const deadline = Date.now() + 30_000;
+    const deadline = Date.now() + 50_000;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 1500));
       const pollRes = await pix2textFetch(`${cleanBase}/api/process-pdf/${encodeURIComponent(pixId)}`, {
