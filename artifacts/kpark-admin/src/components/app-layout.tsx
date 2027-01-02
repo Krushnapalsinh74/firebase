@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Link, useLocation } from 'wouter';
-import { LayoutDashboard, CreditCard, Layers, Sparkles, FileUp, LibraryBig, History, Cpu, FileText, BarChart3, LogOut, Menu, Pin, PinOff, Sun, Moon, Globe, IndianRupee, Users, Settings, MonitorPlay, UserCheck, CheckCircle2, ScrollText, Chrome, Bot } from 'lucide-react';
+import { LayoutDashboard, CreditCard, Layers, Sparkles, FileUp, LibraryBig, Flag, History, Cpu, FileText, BarChart3, LogOut, Menu, Pin, PinOff, Sun, Moon, Globe, IndianRupee, Users, Settings, MonitorPlay, UserCheck, CheckCircle2, ScrollText, Chrome, Bot } from 'lucide-react';
 import { useAuthStore } from '@/hooks/use-auth';
 import { useThemeStore } from '@/hooks/use-theme';
 import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
@@ -16,6 +16,7 @@ interface NavItemDef {
   permKey?: string;
   superAdminOnly?: boolean;
   isApprovalTab?: boolean;
+  isFlaggedTab?: boolean;
 }
 
 const allNavItems: NavItemDef[] = [
@@ -27,6 +28,7 @@ const allNavItems: NavItemDef[] = [
   { href: '/generate', label: 'Generate', icon: Sparkles, permKey: 'generate' },
   { href: '/pdf-extractor', label: 'PDF AI Extractor', icon: FileUp, permKey: 'pdf-extractor' },
   { href: '/questions', label: 'Questions', icon: LibraryBig, permKey: 'questions' },
+  { href: '/flagged-questions', label: 'Flagged Questions', icon: Flag, permKey: 'questions', isFlaggedTab: true },
   { href: '/jobs', label: 'Jobs', icon: History, permKey: 'generate' },
   { href: '/providers', label: 'Providers', icon: Cpu, superAdminOnly: true },
   { href: '/browser', label: 'AI Browser & Images', icon: MonitorPlay, permKey: 'generate' },
@@ -62,6 +64,21 @@ function NavLinks({ isExpanded = true }: { isExpanded?: boolean }) {
 
   const pendingCount = approvalsData?.pendingCount || 0;
 
+  const { data: flaggedData } = useQuery({
+    queryKey: ['flagged-questions-count'],
+    queryFn: async () => {
+      if (!isSuperAdmin && !userPerms.includes('questions')) return { openCount: 0 };
+      const res = await fetch('/api/admin/flagged-questions/count', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return { openCount: 0 };
+      return res.json() as Promise<{ openCount: number }>;
+    },
+    refetchInterval: 20000,
+  });
+
+  const openFlagCount = flaggedData?.openCount || 0;
+
   const visibleNavItems = allNavItems.filter((item) => {
     if (isSuperAdmin) return true;
     if (item.superAdminOnly) return false;
@@ -72,8 +89,9 @@ function NavLinks({ isExpanded = true }: { isExpanded?: boolean }) {
 
   return (
     <div className="flex flex-col gap-1 w-full">
-      {visibleNavItems.map(({ href, label, icon: Icon, isApprovalTab }) => {
+      {visibleNavItems.map(({ href, label, icon: Icon, isApprovalTab, isFlaggedTab }) => {
         const isActive = location.startsWith(href);
+        const badgeCount = isApprovalTab && isSuperAdmin ? pendingCount : isFlaggedTab ? openFlagCount : 0;
         return (
           <Button
             key={href}
@@ -88,14 +106,14 @@ function NavLinks({ isExpanded = true }: { isExpanded?: boolean }) {
               </div>
               <div className={`flex items-center transition-all duration-300 ease-in-out overflow-hidden ${isExpanded ? 'w-[140px] opacity-100' : 'w-0 opacity-0'}`}>
                 <span className="truncate">{label}</span>
-                {isApprovalTab && pendingCount > 0 && isSuperAdmin && (
+                {badgeCount > 0 && (
                   <Badge variant="destructive" className="h-4 px-1.5 text-[10px] rounded-full ml-auto shrink-0">
-                    {pendingCount}
+                    {badgeCount}
                   </Badge>
                 )}
               </div>
             </div>
-            {isApprovalTab && pendingCount > 0 && isSuperAdmin && !isExpanded && (
+            {badgeCount > 0 && !isExpanded && (
               <span className="absolute top-1 right-5 h-2.5 w-2.5 rounded-full bg-destructive border-2 border-background"></span>
             )}
           </Button>

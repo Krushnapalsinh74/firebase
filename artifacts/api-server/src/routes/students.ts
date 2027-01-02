@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { firestore, nextId, docToObj, nowTs } from "@workspace/db";
-import { requireAuth, signToken } from "../lib/auth.js";
+import { requireAuth, signToken, assertDangerZoneAuthorized } from "../lib/auth.js";
 import { getAuth } from "firebase-admin/auth";
 import bcrypt from "bcryptjs";
 
@@ -142,11 +142,7 @@ router.post("/students/register", async (req, res) => {
 // ── DELETE /students/all — wipe all student users from Firebase Auth and Firestore ─
 router.delete("/students/all", requireAuth, async (req, res) => {
   try {
-    const userRole = (req as any).user?.role;
-    if (userRole !== "admin" && userRole !== "superadmin") {
-      res.status(403).json({ error: "Only admins can delete all users" });
-      return;
-    }
+    if (!(await assertDangerZoneAuthorized(req, res))) return;
 
     const ADMIN_EMAILS = new Set(["admin@yunora.ai", "admin@kpark.com", "admin@yunora.edu"]);
 

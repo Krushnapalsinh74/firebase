@@ -1,5 +1,10 @@
 import { Router } from "express";
-import { requireAuth } from "../lib/auth.js";
+import {
+  requireAuth,
+  signDangerToken,
+  verifyAdminPasswordForUser,
+  assertDangerZoneAuthorized,
+} from "../lib/auth.js";
 import { firestore, docToObj } from "@workspace/db";
 
 const router = Router();
@@ -197,17 +202,40 @@ async function deleteCollection(collectionName: string) {
   return count;
 }
 
+// ── POST /settings/verify-danger-password — unlock Danger Zone with admin password ─
+router.post("/settings/verify-danger-password", requireAuth, async (req, res) => {
+  try {
+    const caller = (req as any).user as { userId: number; email: string; role: string };
+    if (caller?.role !== "admin" && caller?.role !== "superadmin") {
+      res.status(403).json({ error: "Only admins can unlock the Danger Zone" });
+      return;
+    }
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    if (!password) {
+      res.status(400).json({ error: "Password is required" });
+      return;
+    }
+    const ok = await verifyAdminPasswordForUser(caller, password);
+    if (!ok) {
+      res.status(401).json({ error: "Incorrect admin password" });
+      return;
+    }
+    const dangerToken = signDangerToken(caller);
+    res.json({ verified: true, dangerToken, expiresInSeconds: 900 });
+  } catch (error) {
+    console.error("Error verifying danger password:", error);
+    res.status(500).json({ error: "Failed to verify password" });
+  }
+});
+
 // ── POST /settings/reset-all-data — factory reset all educational repository data ─
 router.post("/settings/reset-all-data", requireAuth, async (req, res) => {
   try {
-    const userRole = (req as any).user?.role;
-    if (userRole !== "admin" && userRole !== "superadmin") {
-      res.status(403).json({ error: "Only admins can perform a factory data reset" });
-      return;
-    }
+    if (!(await assertDangerZoneAuthorized(req, res))) return;
 
     const collections = [
       "questions",
+      "questionFlags",
       "papers",
       "topics",
       "chapters",

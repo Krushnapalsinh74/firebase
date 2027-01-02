@@ -1,5 +1,7 @@
 import jwt from "jsonwebtoken";
+import bcrypt from "bcryptjs";
 import { type Request, type Response, type NextFunction } from "express";
+import { firestore, docToObj } from "@workspace/db";
 
 const JWT_SECRET = process.env["JWT_SECRET"] ?? "yunora-secret-key-change-in-production";
 
@@ -9,6 +11,76 @@ export function signToken(payload: { userId: number; email: string; role: string
 
 export function verifyToken(token: string): { userId: number; email: string; role: string } {
   return jwt.verify(token, JWT_SECRET) as { userId: number; email: string; role: string };
+}
+
+export function signDangerToken(payload: { userId: number; email: string; role: string }): string {
+  return jwt.sign({ ...payload, scope: "danger_zone" }, JWT_SECRET, { expiresIn: "15m" });
+}
+
+export function verifyDangerToken(token: string, expectedUserId: number): boolean {
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET) as { userId?: number; role?: string; scope?: string };
+    return (
+      decoded?.scope === "danger_zone" &&
+      Number(decoded.userId) === Number(expectedUserId) &&
+      (decoded.role === "admin" || decoded.role === "superadmin")
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyAdminPasswordForUser(
+  caller: { userId: number; email: string; role: string },
+  password: string,
+): Promise<boolean> {
+  if (!password || !caller?.userId) return false;
+
+  const userDoc = await firestore.collection("users").doc(String(caller.userId)).get();
+  const found = docToObj(userDoc) as any;
+  if (found?.isActive && found?.passwordHash) {
+    const ok = await bcrypt.compare(password, found.passwordHash);
+    if (ok) return true;
+  }
+
+  // Fallback for configured admin test account if no passwordHash exists
+  try {
+    const paymentSnap = await firestore.collection("settings").doc("payment").get();
+    if (paymentSnap.exists) {
+      const pData = paymentSnap.data() as any;
+      if (
+        pData?.testAccountEmail &&
+        pData?.testAccountPassword &&
+        String(caller.email || "").toLowerCase().trim() === String(pData.testAccountEmail).toLowerCase().trim() &&
+        password === pData.testAccountPassword
+      ) {
+        return true;
+      }
+    }
+  } catch {}
+
+  return false;
+}
+
+export async function assertDangerZoneAuthorized(req: Request, res: Response): Promise<boolean> {
+  const caller = (req as any).user as { userId: number; email: string; role: string } | undefined;
+  if (!caller || (caller.role !== "admin" && caller.role !== "superadmin")) {
+    res.status(403).json({ error: "Only admins can access the Danger Zone" });
+    return false;
+  }
+
+  const headerToken = String(req.headers["x-danger-token"] || "").trim();
+  if (headerToken && verifyDangerToken(headerToken, caller.userId)) {
+    return true;
+  }
+
+  const bodyPassword = typeof (req.body as any)?.password === "string" ? (req.body as any).password : "";
+  if (bodyPassword && (await verifyAdminPasswordForUser(caller, bodyPassword))) {
+    return true;
+  }
+
+  res.status(401).json({ error: "Danger Zone password verification required or expired", code: "DANGER_AUTH_REQUIRED" });
+  return false;
 }
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {

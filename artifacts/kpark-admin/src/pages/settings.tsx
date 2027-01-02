@@ -7,7 +7,7 @@ import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle }
 import { useToast } from '@/hooks/use-toast';
 import { 
   Loader2, Eye, EyeOff, CheckCircle2, AlertCircle, RefreshCw, 
-  KeyRound, UserCheck, ShieldCheck, Trash2, AlertTriangle 
+  KeyRound, UserCheck, ShieldCheck, Trash2, AlertTriangle, Lock, Unlock 
 } from 'lucide-react';
 import { customFetch } from '@workspace/api-client-react';
 import {
@@ -44,7 +44,12 @@ export default function SettingsPage() {
     message: string;
   }>({ status: 'idle', message: '' });
 
-  // Danger Zone dialogs
+  // Danger Zone lock & dialogs
+  const [dangerToken, setDangerToken] = useState<string | null>(null);
+  const [dangerPassword, setDangerPassword] = useState('');
+  const [showDangerPassword, setShowDangerPassword] = useState(false);
+  const [isVerifyingDanger, setIsVerifyingDanger] = useState(false);
+  const [dangerAuthError, setDangerAuthError] = useState('');
   const [resetDataOpen, setResetDataOpen] = useState(false);
   const [resetUsersOpen, setResetUsersOpen] = useState(false);
   const [isResettingData, setIsResettingData] = useState(false);
@@ -156,7 +161,47 @@ export default function SettingsPage() {
     });
   };
 
+  const handleUnlockDangerZone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!dangerPassword.trim()) {
+      setDangerAuthError('Please enter your admin password.');
+      return;
+    }
+    setIsVerifyingDanger(true);
+    setDangerAuthError('');
+    try {
+      const res: any = await customFetch('/api/settings/verify-danger-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: dangerPassword }),
+      });
+      if (res?.verified && res?.dangerToken) {
+        setDangerToken(res.dangerToken);
+        setDangerPassword('');
+        setShowDangerPassword(false);
+        toast({ title: 'Danger Zone Unlocked', description: 'Access granted for this session (15 min).' });
+      } else {
+        setDangerAuthError('Verification failed. Please check your password.');
+      }
+    } catch (err: any) {
+      const msg = err?.data?.error || err?.message || 'Incorrect admin password.';
+      setDangerAuthError(msg);
+      toast({ title: 'Unlock Failed', description: msg, variant: 'destructive' });
+    } finally {
+      setIsVerifyingDanger(false);
+    }
+  };
+
+  const handleLockDangerZone = () => {
+    setDangerToken(null);
+    setDangerPassword('');
+    setDangerAuthError('');
+    setResetDataOpen(false);
+    setResetUsersOpen(false);
+  };
+
   const handleResetAllData = async () => {
+    if (!dangerToken) return;
     if (confirmInput.trim() !== 'DELETE ALL DATA') {
       toast({
         title: 'Confirmation phrase mismatch',
@@ -167,7 +212,10 @@ export default function SettingsPage() {
     }
     setIsResettingData(true);
     try {
-      await customFetch('/api/settings/reset-all-data', { method: 'POST' });
+      await customFetch('/api/settings/reset-all-data', {
+        method: 'POST',
+        headers: { 'X-Danger-Token': dangerToken },
+      });
       toast({
         title: 'Factory Reset Complete',
         description: 'All questions, papers, syllabus hierarchy, and logs have been wiped.',
@@ -176,9 +224,12 @@ export default function SettingsPage() {
       setConfirmInput('');
       queryClient.invalidateQueries();
     } catch (err: any) {
+      if (err?.status === 401 || err?.data?.code === 'DANGER_AUTH_REQUIRED') {
+        handleLockDangerZone();
+      }
       toast({
         title: 'Failed to reset data',
-        description: err?.message || 'An error occurred while resetting data.',
+        description: err?.data?.error || err?.message || 'An error occurred while resetting data.',
         variant: 'destructive',
       });
     } finally {
@@ -187,9 +238,13 @@ export default function SettingsPage() {
   };
 
   const handleResetAllUsers = async () => {
+    if (!dangerToken) return;
     setIsResettingUsers(true);
     try {
-      const res: any = await customFetch('/api/students/all', { method: 'DELETE' });
+      const res: any = await customFetch('/api/students/all', {
+        method: 'DELETE',
+        headers: { 'X-Danger-Token': dangerToken },
+      });
       toast({
         title: 'All Users Removed',
         description: `Successfully wiped ${res.deletedCount ?? 'all'} student accounts.`,
@@ -197,9 +252,12 @@ export default function SettingsPage() {
       setResetUsersOpen(false);
       queryClient.invalidateQueries({ queryKey: ['/api/students'] });
     } catch (err: any) {
+      if (err?.status === 401 || err?.data?.code === 'DANGER_AUTH_REQUIRED') {
+        handleLockDangerZone();
+      }
       toast({
         title: 'Failed to remove users',
-        description: err?.message || 'An error occurred while deleting users.',
+        description: err?.data?.error || err?.message || 'An error occurred while deleting users.',
         variant: 'destructive',
       });
     } finally {
@@ -440,57 +498,138 @@ export default function SettingsPage() {
       {/* Danger Zone Card */}
       <Card className="border-destructive/40 bg-destructive/5">
         <CardHeader>
-          <div className="flex items-center gap-2 text-destructive">
-            <div className="p-2 rounded-lg bg-destructive/10">
-              <AlertTriangle className="h-5 w-5" />
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2 text-destructive">
+              <div className="p-2 rounded-lg bg-destructive/10">
+                {dangerToken ? <AlertTriangle className="h-5 w-5" /> : <Lock className="h-5 w-5" />}
+              </div>
+              <div>
+                <CardTitle className="text-destructive flex items-center gap-2">
+                  Danger Zone
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full border border-destructive/30 bg-destructive/10">
+                    {dangerToken ? 'Unlocked' : 'Locked'}
+                  </span>
+                </CardTitle>
+                <CardDescription className="text-destructive/80">
+                  Irreversible maintenance actions for purging database data and student accounts.
+                </CardDescription>
+              </div>
             </div>
-            <div>
-              <CardTitle className="text-destructive">Danger Zone</CardTitle>
-              <CardDescription className="text-destructive/80">
-                Irreversible maintenance actions for purging database data and student accounts.
-              </CardDescription>
-            </div>
+            {dangerToken && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleLockDangerZone}
+                className="gap-1.5 border-destructive/30 text-destructive hover:bg-destructive/10 shrink-0"
+              >
+                <Lock className="h-3.5 w-3.5" />
+                Lock Zone
+              </Button>
+            )}
           </div>
         </CardHeader>
         <CardContent className="space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-lg border border-destructive/20 bg-background/60">
-            <div>
-              <h4 className="font-semibold text-sm">Remove All Users</h4>
-              <p className="text-xs text-muted-foreground mt-0.5">
-                Permanently wipes all student accounts from Firebase Authentication and Firestore profiles.
-              </p>
-            </div>
-            <Button
-              variant="destructive"
-              size="sm"
-              onClick={() => setResetUsersOpen(true)}
-              className="gap-2 shrink-0"
-            >
-              <Trash2 className="h-4 w-4" />
-              Remove All Users
-            </Button>
-          </div>
+          {!dangerToken ? (
+            <form onSubmit={handleUnlockDangerZone} className="p-4 sm:p-5 rounded-lg border border-destructive/25 bg-background/80 space-y-4">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-full bg-destructive/10 text-destructive shrink-0 mt-0.5">
+                  <Lock className="h-4 w-4" />
+                </div>
+                <div>
+                  <h4 className="font-semibold text-sm">Password Required to Access Danger Zone</h4>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    Enter your admin account password to reveal and unlock destructive database actions.
+                  </p>
+                </div>
+              </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-lg border border-destructive/20 bg-background/60">
-            <div>
-              <h4 className="font-semibold text-sm">Remove All Data (Factory Reset)</h4>
-              <p className="text-xs text-muted-foreground mt-0.5">
-                Permanently wipes all questions, papers, syllabus hierarchy (boards, standards, subjects, chapters, topics), generation jobs, and activity logs.
-              </p>
-            </div>
-            <Button
-              variant="destructive"
-              size="sm"
-              onClick={() => {
-                setConfirmInput('');
-                setResetDataOpen(true);
-              }}
-              className="gap-2 shrink-0 bg-destructive hover:bg-destructive/90"
-            >
-              <AlertTriangle className="h-4 w-4" />
-              Remove All Data
-            </Button>
-          </div>
+              <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center">
+                <div className="relative flex-1">
+                  <Input
+                    id="dangerZonePassword"
+                    type={showDangerPassword ? 'text' : 'password'}
+                    placeholder="Enter admin password..."
+                    value={dangerPassword}
+                    onChange={(e) => {
+                      setDangerPassword(e.target.value);
+                      if (dangerAuthError) setDangerAuthError('');
+                    }}
+                    className="pr-10"
+                    autoComplete="current-password"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowDangerPassword(!showDangerPassword)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                  >
+                    {showDangerPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+                <Button
+                  type="submit"
+                  variant="destructive"
+                  disabled={isVerifyingDanger || !dangerPassword.trim()}
+                  className="gap-2 shrink-0"
+                >
+                  {isVerifyingDanger ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Unlock className="h-4 w-4" />
+                  )}
+                  Unlock Danger Zone
+                </Button>
+              </div>
+
+              {dangerAuthError && (
+                <p className="text-xs text-destructive font-medium flex items-center gap-1.5">
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                  {dangerAuthError}
+                </p>
+              )}
+            </form>
+          ) : (
+            <>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-lg border border-destructive/20 bg-background/60">
+                <div>
+                  <h4 className="font-semibold text-sm">Remove All Users</h4>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    Permanently wipes all student accounts from Firebase Authentication and Firestore profiles.
+                  </p>
+                </div>
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => setResetUsersOpen(true)}
+                  className="gap-2 shrink-0"
+                >
+                  <Trash2 className="h-4 w-4" />
+                  Remove All Users
+                </Button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-lg border border-destructive/20 bg-background/60">
+                <div>
+                  <h4 className="font-semibold text-sm">Remove All Data (Factory Reset)</h4>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    Permanently wipes all questions, papers, syllabus hierarchy (boards, standards, subjects, chapters, topics), generation jobs, and activity logs.
+                  </p>
+                </div>
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    setConfirmInput('');
+                    setResetDataOpen(true);
+                  }}
+                  className="gap-2 shrink-0 bg-destructive hover:bg-destructive/90"
+                >
+                  <AlertTriangle className="h-4 w-4" />
+                  Remove All Data
+                </Button>
+              </div>
+            </>
+          )}
         </CardContent>
       </Card>
 

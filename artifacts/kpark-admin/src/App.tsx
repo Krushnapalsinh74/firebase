@@ -12,6 +12,7 @@ import DashboardPage from "@/pages/dashboard";
 import HierarchyPage from "@/pages/hierarchy";
 import GeneratePage from "@/pages/generate";
 import QuestionsPage from "@/pages/questions";
+import FlaggedQuestionsPage from "@/pages/flagged-questions";
 import JobsPage from "@/pages/jobs";
 import ProvidersPage from "@/pages/providers";
 import PapersPage from "@/pages/papers";
@@ -46,6 +47,7 @@ function AdminProtectedRoutes() {
           <Route path="/generate" component={GeneratePage} />
           <Route path="/pdf-extractor" component={PdfExtractorPage} />
           <Route path="/questions" component={QuestionsPage} />
+          <Route path="/flagged-questions" component={FlaggedQuestionsPage} />
           <Route path="/jobs" component={JobsPage} />
           <Route path="/providers" component={ProvidersPage} />
           <Route path="/browser" component={BrowserPage} />
